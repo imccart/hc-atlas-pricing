@@ -5,13 +5,13 @@ CLAUDE.md
 # Data (track code, not data)
 data/
 
+# Working markdown — planning docs, design notes
+agents/
+
 # Scratch/temporary files
 scratch/
 
 # R artifacts
-.Rhistory
-.Rdata
-.RData
 .Rproj.user/
 *.Rproj
 
