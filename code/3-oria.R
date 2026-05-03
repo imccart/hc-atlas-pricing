@@ -261,12 +261,10 @@ jaccard_words <- function(a, b) {
 hcris_ref <- fread("data/output/hcris-panel.csv") %>%
   as_tibble() %>%
   mutate(ccn = as.character(ccn)) %>%
-  filter(acute == TRUE) %>%
-  group_by(ccn) %>%
-  slice_max(year, n = 1) %>%
-  ungroup() %>%
-  select(ccn, hcris_name = name, hcris_city = city, hcris_state = state) %>%
+  filter(acute == TRUE, !is.na(year)) %>%
+  arrange(ccn, desc(year)) %>%
   distinct(ccn, .keep_all = TRUE) %>%
+  select(ccn, hcris_name = name, hcris_city = city, hcris_state = state) %>%
   mutate(clean_name = preprocess_name(hcris_name),
          clean_city = tolower(trimws(hcris_city)))
 
