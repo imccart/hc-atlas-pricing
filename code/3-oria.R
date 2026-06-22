@@ -61,7 +61,7 @@ if (!file.exists("data/output/oria-rates-drg.csv") ||
       gsub("\\\\", "/", .)
     sql <- paste0(
       "SELECT hospital_id, description, ms_drg, cpt, hcpcs, ",
-      "payer_name, plan_name, ",
+      "payer_name, plan_name, methodology_normalized, payer_type, ",
       "standard_charge_dollar, gross_charge, discounted_cash, minimum, maximum, ",
       "setting, billing_class ",
       "FROM read_parquet('", path, "') WHERE ", code_filter
@@ -107,8 +107,8 @@ if (!file.exists("data/output/oria-rates-drg.csv") ||
     ) %>%
       mutate(hcpcs_cpt = coalesce(cpt, hcpcs)) %>%
       select(hospital_id, description, ms_drg, hcpcs_cpt,
-             payer_name, plan_name, standard_charge, rate_category,
-             setting, billing_class)
+             payer_name, plan_name, methodology_normalized, payer_type,
+             standard_charge, rate_category, setting, billing_class)
   }
 
   drg_in <- paste0("'", target_drgs$code, "'", collapse = ", ")
@@ -387,7 +387,8 @@ rates_detail <- rates %>%
   select(hospital_id, ccn, oria_name, oria_state,
          code, code_type, label, setting,
          rate_category, standard_charge,
-         payer, plan, payer_category)
+         payer, plan, payer_category,
+         methodology_normalized, payer_type)
 
 write_csv(rates_detail, "data/output/oria-hospital-rates.csv")
 message("Wrote data/output/oria-hospital-rates.csv: ",
@@ -400,6 +401,68 @@ commercial_cats <- c("BCBS", "UHC", "Aetna", "Cigna", "Humana",
                      "Kaiser", "Centene", "Molina", "MultiPlan",
                      "Bright Health", "Harvard Pilgrim", "Select Health",
                      "Healthfirst", "EmblemHealth", "Other")
+
+# Standardized inpatient price — fixed common-DRG basket.
+# Eight MS-DRGs are widely posted in the transparency files (heart failure,
+# sepsis, joint replacement, bowel, spine); the rest are sparse. Scoring every
+# hospital on this same fixed basket removes case-mix differences, so variation
+# reflects price, not which codes a hospital chose to post. oria_std_index is
+# the mean across basket DRGs of (hospital rate / cross-hospital median for that
+# DRG) — 1.0 means the basket median, mix-neutral and robust to partial posting.
+# oria_std_price expresses that index in dollars (index x average basket rate).
+basket_drg <- c("291", "871", "292", "470", "330", "329", "743", "473")
+
+# Restrict to CASE-RATE methodology and COMMERCIAL payer_type. MRF DRG rates come
+# in mixed methodologies — per-diem and percent-of-charge values (often a few
+# thousand dollars for a full admission) sit next to true case rates and crater
+# the median toward Medicare. methodology_normalized / payer_type are clean fields
+# from the Oria parquet; pooling only commercial case rates is the like-for-like set.
+basket_rates <- rates_detail %>%
+  filter(code_type == "MS-DRG", rate_category == "negotiated",
+         methodology_normalized == "case rate", payer_type == "Commercial",
+         !is.na(ccn), code %in% basket_drg, standard_charge > 0) %>%
+  group_by(ccn, code) %>%
+  summarize(rate = median(standard_charge, na.rm = TRUE), .groups = "drop")
+
+basket_ref <- basket_rates %>%
+  group_by(code) %>%
+  summarize(ref = median(rate, na.rm = TRUE), .groups = "drop")
+basket_dollar <- mean(basket_ref$ref)   # dollar value of the reference basket
+
+# Medicare standardized payment per basket DRG (FY2025 IPPS final rule, stored in
+# research-data). Payment per relative-weight unit = operating standardized
+# amount (labor + nonlabor, at wage index 1.0) + national capital federal rate;
+# Medicare payment for a DRG = that x the DRG relative weight. This gives a
+# case-mix- and geography-neutral denominator, so commercial / Medicare is a
+# clean markup. Absolute path: the data/input symlink needs admin on this box.
+ipps_dir <- "D:/research-data/payment-rates-ipps"
+br <- read_csv(file.path(ipps_dir, "base-rates.csv"), show_col_types = FALSE)
+mcare_per_weight <- br$operating_labor[1] + br$operating_nonlabor[1] + br$capital_federal_rate[1]
+
+t5 <- read_tsv(file.path(ipps_dir, "DRG Weights/FY2025/FY2025_FR_Table_5.txt"),
+               skip = 1, show_col_types = FALSE)
+names(t5)[c(1, 7)] <- c("msdrg", "weight")   # col 1 = MS-DRG, col 7 = Weights - Before Cap
+mcare_pay <- t5 %>%
+  transmute(code = as.character(suppressWarnings(as.integer(msdrg))),
+            mcare_pay = mcare_per_weight * as.numeric(weight)) %>%
+  filter(code %in% basket_drg)
+
+oria_basket <- basket_rates %>%
+  left_join(basket_ref, by = "code") %>%
+  left_join(mcare_pay, by = "code") %>%
+  mutate(rel = rate / ref, mratio = rate / mcare_pay) %>%
+  group_by(ccn) %>%
+  summarize(oria_std_n = n(),
+            oria_std_index   = mean(rel),
+            oria_mcare_ratio = mean(mratio, na.rm = TRUE),
+            .groups = "drop") %>%
+  filter(oria_std_n >= 6) %>%
+  mutate(oria_std_price   = round(oria_std_index * basket_dollar),
+         oria_mcare_ratio = round(oria_mcare_ratio, 2))
+
+message("Standardized basket: ", nrow(oria_basket),
+        " hospitals (>=6 of 8 DRGs); reference basket $", round(basket_dollar),
+        "; Medicare $/weight ", round(mcare_per_weight))
 
 oria_summary <- rates_detail %>%
   filter(rate_category == "negotiated",
@@ -436,7 +499,8 @@ oria_summary <- rates_detail %>%
       summarize(oria_median_op = median(standard_charge, na.rm = TRUE),
                 oria_n_op = n(), .groups = "drop"),
     by = "ccn"
-  )
+  ) %>%
+  left_join(oria_basket, by = "ccn")
 
 write_csv(oria_summary, "data/output/oria-hospital-summary.csv")
 message("Wrote data/output/oria-hospital-summary.csv: ",
