@@ -402,43 +402,23 @@ commercial_cats <- c("BCBS", "UHC", "Aetna", "Cigna", "Humana",
                      "Bright Health", "Harvard Pilgrim", "Select Health",
                      "Healthfirst", "EmblemHealth", "Other")
 
-# Standardized inpatient price — fixed common-DRG basket.
-# Eight MS-DRGs are widely posted in the transparency files (heart failure,
-# sepsis, joint replacement, bowel, spine); the rest are sparse. Scoring every
-# hospital on this same fixed basket removes case-mix differences, so variation
-# reflects price, not which codes a hospital chose to post. oria_std_index is
-# the mean across basket DRGs of (hospital rate / cross-hospital median for that
-# DRG) — 1.0 means the basket median, mix-neutral and robust to partial posting.
-# oria_std_price expresses that index in dollars (index x average basket rate).
+# Standardized inpatient price + commercial-to-Medicare ratio — fixed DRG basket.
+# Eight MS-DRGs are widely posted in the MRF (heart failure, sepsis, joint
+# replacement, bowel, spine); the rest are sparse. Scoring every hospital on this
+# same fixed basket removes case-mix differences, so variation reflects price.
+# oria_std_index = mean across basket DRGs of (rate / cross-hospital median),
+# 1.0 = basket median; oria_std_price = index x reference basket; oria_mcare_ratio
+# = mean across basket DRGs of (rate / Medicare payment for that DRG).
 basket_drg <- c("291", "871", "292", "470", "330", "329", "743", "473")
 
-# Restrict to CASE-RATE methodology and COMMERCIAL payer_type. MRF DRG rates come
-# in mixed methodologies — per-diem and percent-of-charge values (often a few
-# thousand dollars for a full admission) sit next to true case rates and crater
-# the median toward Medicare. methodology_normalized / payer_type are clean fields
-# from the Oria parquet; pooling only commercial case rates is the like-for-like set.
-basket_rates <- rates_detail %>%
-  filter(code_type == "MS-DRG", rate_category == "negotiated",
-         methodology_normalized == "case rate", payer_type == "Commercial",
-         !is.na(ccn), code %in% basket_drg, standard_charge > 0) %>%
-  group_by(ccn, code) %>%
-  summarize(rate = median(standard_charge, na.rm = TRUE), .groups = "drop")
-
-basket_ref <- basket_rates %>%
-  group_by(code) %>%
-  summarize(ref = median(rate, na.rm = TRUE), .groups = "drop")
-basket_dollar <- mean(basket_ref$ref)   # dollar value of the reference basket
-
-# Medicare standardized payment per basket DRG (FY2025 IPPS final rule, stored in
-# research-data). Payment per relative-weight unit = operating standardized
-# amount (labor + nonlabor, at wage index 1.0) + national capital federal rate;
-# Medicare payment for a DRG = that x the DRG relative weight. This gives a
-# case-mix- and geography-neutral denominator, so commercial / Medicare is a
-# clean markup. Absolute path: the data/input symlink needs admin on this box.
+# Medicare standardized payment per basket DRG (FY2025 IPPS final rule, in
+# research-data). Payment per relative-weight unit = operating standardized amount
+# (labor + nonlabor at wage index 1.0) + national capital federal rate; payment
+# for a DRG = that x the DRG relative weight — a case-mix- and geography-neutral
+# denominator. Absolute path: the data/input symlink needs admin on this box.
 ipps_dir <- "D:/research-data/payment-rates-ipps"
 br <- read_csv(file.path(ipps_dir, "base-rates.csv"), show_col_types = FALSE)
 mcare_per_weight <- br$operating_labor[1] + br$operating_nonlabor[1] + br$capital_federal_rate[1]
-
 t5 <- read_tsv(file.path(ipps_dir, "DRG Weights/FY2025/FY2025_FR_Table_5.txt"),
                skip = 1, show_col_types = FALSE)
 names(t5)[c(1, 7)] <- c("msdrg", "weight")   # col 1 = MS-DRG, col 7 = Weights - Before Cap
@@ -447,14 +427,42 @@ mcare_pay <- t5 %>%
             mcare_pay = mcare_per_weight * as.numeric(weight)) %>%
   filter(code %in% basket_drg)
 
+# Restrict to the like-for-like commercial set. Three filters, in order:
+#  (1) methodology_normalized == "case rate" — drop per-diem / percent-of-charge
+#      rows (a few thousand $ for a full admission) that crater the median.
+#  (2) payer_type == "Commercial" MINUS Medicaid / Medicare-Advantage payers the
+#      MRF mistags as Commercial (AETNA BETTER HEALTH, HUMANA MEDICAID HMO, MOLINA,
+#      ...) which post Medicaid-level rates (15-42% of Medicare).
+#  (3) plausibility floor: drop rates below 85% of the DRG's Medicare payment —
+#      commercial inpatient is ~always >= Medicare, so sub-floor "commercial" rates
+#      are residual mistagged Medicaid/MA, not real commercial prices.
+medicaid_ma <- paste0(
+  "MEDICAID|MEDI-CAL|MEDICAL ASSISTANCE|TITLE XIX|BETTER HEALTH|COMMUNITY PLAN|",
+  "AMERIGROUP|WELLCARE|MOLINA|CARESOURCE|MERIDIAN HEALTH|PEACH STATE|SUNSHINE HEALTH|",
+  "SUPERIOR HEALTHPLAN|AMERIHEALTH CARITAS|HEALTHY BLUE|MEDICARE|\\bMAPD\\b|D-?SNP|DUAL ELIG")
+
+basket_rates <- rates_detail %>%
+  filter(code_type == "MS-DRG", rate_category == "negotiated",
+         methodology_normalized == "case rate", payer_type == "Commercial",
+         !is.na(ccn), code %in% basket_drg, standard_charge > 0,
+         !str_detect(toupper(payer), medicaid_ma)) %>%
+  left_join(mcare_pay, by = "code") %>%
+  filter(standard_charge >= 0.85 * mcare_pay) %>%
+  group_by(ccn, code) %>%
+  summarize(rate = median(standard_charge), mcare_pay = first(mcare_pay), .groups = "drop")
+
+basket_ref <- basket_rates %>%
+  group_by(code) %>%
+  summarize(ref = median(rate), .groups = "drop")
+basket_dollar <- mean(basket_ref$ref)   # dollar value of the reference basket
+
 oria_basket <- basket_rates %>%
   left_join(basket_ref, by = "code") %>%
-  left_join(mcare_pay, by = "code") %>%
   mutate(rel = rate / ref, mratio = rate / mcare_pay) %>%
   group_by(ccn) %>%
   summarize(oria_std_n = n(),
             oria_std_index   = mean(rel),
-            oria_mcare_ratio = mean(mratio, na.rm = TRUE),
+            oria_mcare_ratio = mean(mratio),
             .groups = "drop") %>%
   filter(oria_std_n >= 6) %>%
   mutate(oria_std_price   = round(oria_std_index * basket_dollar),
