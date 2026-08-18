@@ -57,6 +57,21 @@ n_oria <- sum(!is.na(panel$oria_median_rate))
 message("Oria joined: ", format(n_oria, big.mark = ","), " rows with Oria data (",
         n_distinct(panel$ccn[!is.na(panel$oria_median_rate)]), " hospitals)")
 
+# 4. Join own-archive MRF summary --------------------------------------------
+# Same construction as the Oria columns (see code/helpers/summarize.R), built
+# from our own capture of the hospital postings rather than Trilliant's. Also
+# cross-sectional, so it attaches to all years.
+
+mrf <- read_csv("data/output/mrf-hospital-summary.csv", show_col_types = FALSE) %>%
+  mutate(ccn = as.character(ccn))
+
+panel <- panel %>%
+  left_join(mrf, by = "ccn")
+
+n_mrf <- sum(!is.na(panel$mrf_median_rate))
+message("MRF joined: ", format(n_mrf, big.mark = ","), " rows with own-archive data (",
+        n_distinct(panel$ccn[!is.na(panel$mrf_median_rate)]), " hospitals)")
+
 # 4. Summary and write -------------------------------------------------------
 
 message("\nFinal panel: ", format(nrow(panel), big.mark = ","), " rows, ",
@@ -65,6 +80,7 @@ message("\nFinal panel: ", format(nrow(panel), big.mark = ","), " rows, ",
 message("  With HCRIS price: ", format(sum(!is.na(panel$hcris_price)), big.mark = ","))
 message("  With RAND price:  ", format(sum(!is.na(panel$rand_rp_combined)), big.mark = ","))
 message("  With Oria rates:  ", format(sum(!is.na(panel$oria_median_rate)), big.mark = ","))
+message("  With MRF rates:   ", format(sum(!is.na(panel$mrf_median_rate)), big.mark = ","))
 message("  With all three:   ", format(sum(!is.na(panel$hcris_price) &
                                             !is.na(panel$rand_rp_combined) &
                                             !is.na(panel$oria_median_rate)), big.mark = ","))

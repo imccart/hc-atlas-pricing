@@ -166,34 +166,8 @@ rates <- rates %>%
 
 message("Cleaned rates: ", format(nrow(rates), big.mark = ","), " rows")
 
-# Payer classification
-classify_payer <- function(payer_name) {
-  # Strip escaped quotes (e.g., ""Aetna"" -> Aetna)
-  clean <- str_replace_all(payer_name, '"+', "")
-  payer_upper <- toupper(trimws(clean))
-  case_when(
-    is.na(payer_name) | payer_upper == "" ~ NA_character_,
-    str_detect(payer_upper, "BLUE\\s*CROSS|BLUE\\s*SHIELD|BCBS|ANTHEM|CAREFIRST|HIGHMARK|PREMERA|REGENCE|WELLMARK|HORIZON|INDEPENDENCE|EXCELLUS|EMPIRE") ~ "BCBS",
-    str_detect(payer_upper, "UNITED\\s*HEALTH|^UNITED$|UHC|OPTUM|UHCSR|UNITED\\s*BEHAVIORAL") ~ "UHC",
-    str_detect(payer_upper, "AETNA|CVS\\s*HEALTH") ~ "Aetna",
-    str_detect(payer_upper, "CIGNA|EVERNORTH") ~ "Cigna",
-    str_detect(payer_upper, "HUMANA|BRAVO\\s*HEALTH") ~ "Humana",
-    str_detect(payer_upper, "KAISER") ~ "Kaiser",
-    str_detect(payer_upper, "CENTENE|WELLCARE|AMBETTER|HEALTH\\s*NET|FIDELIS|PEACH\\s*STATE|SUNSHINE\\s*HEALTH|AMERIGROUP") ~ "Centene",
-    str_detect(payer_upper, "MOLINA") ~ "Molina",
-    str_detect(payer_upper, "MULTIPLAN") ~ "MultiPlan",
-    str_detect(payer_upper, "BRIGHT\\s*HEALTH") ~ "Bright Health",
-    str_detect(payer_upper, "HARVARD\\s*PILGRIM") ~ "Harvard Pilgrim",
-    str_detect(payer_upper, "SELECT\\s*HEALTH") ~ "Select Health",
-    str_detect(payer_upper, "HEALTHFIRST") ~ "Healthfirst",
-    str_detect(payer_upper, "EMBLEM") ~ "EmblemHealth",
-    str_detect(payer_upper, "MEDICARE\\s*ADV|MA-PD|MAPD") ~ "Medicare Advantage",
-    str_detect(payer_upper, "MEDICAID|MEDI-CAL|CHIP") ~ "Medicaid MCO",
-    str_detect(payer_upper, "MEDICARE") ~ "Medicare",
-    str_detect(payer_upper, "TRICARE") ~ "Tricare",
-    TRUE ~ "Other"
-  )
-}
+# Payer classification (classify_payer lives in code/helpers/payer.R, shared
+# with 4-mrf.R so both sources classify payers identically)
 
 rates <- rates %>%
   mutate(payer_category = if_else(
@@ -396,119 +370,12 @@ message("Wrote data/output/oria-hospital-rates.csv: ",
 
 # 6. Hospital-level summary for panel join -----------------------------------
 
-# Commercial negotiated rates only (exclude Medicaid MCO, Medicare, Medicare Advantage)
-commercial_cats <- c("BCBS", "UHC", "Aetna", "Cigna", "Humana",
-                     "Kaiser", "Centene", "Molina", "MultiPlan",
-                     "Bright Health", "Harvard Pilgrim", "Select Health",
-                     "Healthfirst", "EmblemHealth", "Other")
+# One row per CCN, commercial negotiated rates only, plus the standardized
+# eight-DRG basket price and commercial-to-Medicare ratio. The summary itself
+# lives in code/helpers/summarize.R, shared with 4-mrf.R so the Oria columns and
+# the own-archive columns are built the same way and stay comparable.
 
-# Standardized inpatient price + commercial-to-Medicare ratio — fixed DRG basket.
-# Eight MS-DRGs are widely posted in the MRF (heart failure, sepsis, joint
-# replacement, bowel, spine); the rest are sparse. Scoring every hospital on this
-# same fixed basket removes case-mix differences, so variation reflects price.
-# oria_std_index = mean across basket DRGs of (rate / cross-hospital median),
-# 1.0 = basket median; oria_std_price = index x reference basket; oria_mcare_ratio
-# = mean across basket DRGs of (rate / Medicare payment for that DRG).
-basket_drg <- c("291", "871", "292", "470", "330", "329", "743", "473")
-
-# Medicare standardized payment per basket DRG (FY2025 IPPS final rule, in
-# research-data). Payment per relative-weight unit = operating standardized amount
-# (labor + nonlabor at wage index 1.0) + national capital federal rate; payment
-# for a DRG = that x the DRG relative weight — a case-mix- and geography-neutral
-# denominator. Absolute path: the data/input symlink needs admin on this box.
-ipps_dir <- "D:/research-data/payment-rates-ipps"
-br <- read_csv(file.path(ipps_dir, "base-rates.csv"), show_col_types = FALSE)
-mcare_per_weight <- br$operating_labor[1] + br$operating_nonlabor[1] + br$capital_federal_rate[1]
-t5 <- read_tsv(file.path(ipps_dir, "DRG Weights/FY2025/FY2025_FR_Table_5.txt"),
-               skip = 1, show_col_types = FALSE)
-names(t5)[c(1, 7)] <- c("msdrg", "weight")   # col 1 = MS-DRG, col 7 = Weights - Before Cap
-mcare_pay <- t5 %>%
-  transmute(code = as.character(suppressWarnings(as.integer(msdrg))),
-            mcare_pay = mcare_per_weight * as.numeric(weight)) %>%
-  filter(code %in% basket_drg)
-
-# Restrict to the like-for-like commercial set. Three filters, in order:
-#  (1) methodology_normalized == "case rate" — drop per-diem / percent-of-charge
-#      rows (a few thousand $ for a full admission) that crater the median.
-#  (2) payer_type == "Commercial" MINUS Medicaid / Medicare-Advantage payers the
-#      MRF mistags as Commercial (AETNA BETTER HEALTH, HUMANA MEDICAID HMO, MOLINA,
-#      ...) which post Medicaid-level rates (15-42% of Medicare).
-#  (3) plausibility floor: drop rates below 85% of the DRG's Medicare payment —
-#      commercial inpatient is ~always >= Medicare, so sub-floor "commercial" rates
-#      are residual mistagged Medicaid/MA, not real commercial prices.
-medicaid_ma <- paste0(
-  "MEDICAID|MEDI-CAL|MEDICAL ASSISTANCE|TITLE XIX|BETTER HEALTH|COMMUNITY PLAN|",
-  "AMERIGROUP|WELLCARE|MOLINA|CARESOURCE|MERIDIAN HEALTH|PEACH STATE|SUNSHINE HEALTH|",
-  "SUPERIOR HEALTHPLAN|AMERIHEALTH CARITAS|HEALTHY BLUE|MEDICARE|\\bMAPD\\b|D-?SNP|DUAL ELIG")
-
-basket_rates <- rates_detail %>%
-  filter(code_type == "MS-DRG", rate_category == "negotiated",
-         methodology_normalized == "case rate", payer_type == "Commercial",
-         !is.na(ccn), code %in% basket_drg, standard_charge > 0,
-         !str_detect(toupper(payer), medicaid_ma)) %>%
-  left_join(mcare_pay, by = "code") %>%
-  filter(standard_charge >= 0.85 * mcare_pay) %>%
-  group_by(ccn, code) %>%
-  summarize(rate = median(standard_charge), mcare_pay = first(mcare_pay), .groups = "drop")
-
-basket_ref <- basket_rates %>%
-  group_by(code) %>%
-  summarize(ref = median(rate), .groups = "drop")
-basket_dollar <- mean(basket_ref$ref)   # dollar value of the reference basket
-
-oria_basket <- basket_rates %>%
-  left_join(basket_ref, by = "code") %>%
-  mutate(rel = rate / ref, mratio = rate / mcare_pay) %>%
-  group_by(ccn) %>%
-  summarize(oria_std_n = n(),
-            oria_std_index   = mean(rel),
-            oria_mcare_ratio = mean(mratio),
-            .groups = "drop") %>%
-  filter(oria_std_n >= 6) %>%
-  mutate(oria_std_price   = round(oria_std_index * basket_dollar),
-         oria_mcare_ratio = round(oria_mcare_ratio, 2))
-
-message("Standardized basket: ", nrow(oria_basket),
-        " hospitals (>=6 of 8 DRGs); reference basket $", round(basket_dollar),
-        "; Medicare $/weight ", round(mcare_per_weight))
-
-oria_summary <- rates_detail %>%
-  filter(rate_category == "negotiated",
-         payer_category %in% commercial_cats,
-         !is.na(ccn)) %>%
-  group_by(ccn) %>%
-  summarize(
-    oria_median_rate = median(standard_charge, na.rm = TRUE),
-    oria_mean_rate = mean(standard_charge, na.rm = TRUE),
-    oria_n_rates = n(),
-    oria_n_codes = n_distinct(code),
-    oria_n_payers = n_distinct(payer_category),
-    .groups = "drop"
-  ) %>%
-  # Also compute IP vs OP medians
-  left_join(
-    rates_detail %>%
-      filter(rate_category == "negotiated",
-             payer_category %in% commercial_cats,
-             !is.na(ccn),
-             code_type == "MS-DRG") %>%
-      group_by(ccn) %>%
-      summarize(oria_median_ip = median(standard_charge, na.rm = TRUE),
-                oria_n_ip = n(), .groups = "drop"),
-    by = "ccn"
-  ) %>%
-  left_join(
-    rates_detail %>%
-      filter(rate_category == "negotiated",
-             payer_category %in% commercial_cats,
-             !is.na(ccn),
-             code_type == "CPT/HCPCS") %>%
-      group_by(ccn) %>%
-      summarize(oria_median_op = median(standard_charge, na.rm = TRUE),
-                oria_n_op = n(), .groups = "drop"),
-    by = "ccn"
-  ) %>%
-  left_join(oria_basket, by = "ccn")
+oria_summary <- summarize_hospital_rates(rates_detail, prefix = "oria")
 
 write_csv(oria_summary, "data/output/oria-hospital-summary.csv")
 message("Wrote data/output/oria-hospital-summary.csv: ",

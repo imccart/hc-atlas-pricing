@@ -1,12 +1,14 @@
 # Claude Code (local only, not for public repos)
 CLAUDE.md
+MEMORY.md
+agent_history.md
 .claude/
 
 # Data (track code, not data)
 data/
 
-# Working markdown — planning docs, design notes
-agents/
+# Working markdown — planning docs, design notes, data-build decisions
+notes/
 
 # Scratch/temporary files
 scratch/
