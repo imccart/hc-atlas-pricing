@@ -142,6 +142,11 @@ rates <- read_csv("data/output/mrf-hospital-rates.csv",
                   col_types = cols(ccn = col_character(), code = col_character(),
                                    standard_charge = col_double(), .default = col_character()))
 
+# Clean again on read: the rates file on disk predates mrf_clean_text, and a
+# stray non-UTF8 payer name is enough to stop the whole summary.
+rates <- rates %>%
+  mutate(across(any_of(c("payer", "plan", "setting", "label")), mrf_clean_text))
+
 # summarize_hospital_rates drops rows with no ccn, so the unidentified folders
 # sit in the rates file until the identity match fills them in.
 mrf_summary <- summarize_hospital_rates(rates, prefix = "mrf")

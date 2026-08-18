@@ -190,6 +190,19 @@ mrf_stack_codes <- function(dt) {
 }
 
 
+# Text hygiene --------------------------------------------------------------
+# Hospitals post payer names in whatever encoding their vendor used, so a few
+# arrive as Windows-1252 bytes that are not valid UTF-8 (an en dash in
+# "Optum Care Network - Kansas City" was the one that surfaced). toupper() errors
+# outright on those, which kills the whole summary over a handful of rows out of
+# millions. Clean at the boundary rather than defending in every consumer.
+
+mrf_clean_text <- function(x) {
+  if (is.null(x)) return(x)
+  iconv(as.character(x), "UTF-8", "UTF-8", sub = "")
+}
+
+
 # Payer type ----------------------------------------------------------------
 # Oria ships a Commercial / Medicaid / Medicare flag; the CMS schema has no
 # equivalent, so derive it from the payer category. The standardized basket in
@@ -332,6 +345,7 @@ mrf_read_json_batch <- function(jobs, python_exe = "python") {
     read_csv(meta_path, col_types = cols(.default = col_character())) else NULL
 
   rates <- rates %>%
+    mutate(across(any_of(c("payer", "plan", "setting", "label")), mrf_clean_text)) %>%
     mutate(layout = "json", was_zip = NA, reason = NA_character_,
            rate_category = "negotiated",
            payer_category = classify_payer(payer),
@@ -380,6 +394,7 @@ mrf_read_file <- function(path) {
 
   out %>%
     bind_cols(meta[rep(1, nrow(out)), ]) %>%
+    mutate(across(any_of(c("payer", "plan", "setting", "label")), mrf_clean_text)) %>%
     mutate(layout = det$layout, was_zip = was_zip, reason = NA_character_,
            rate_category = "negotiated",
            payer_category = classify_payer(payer),
