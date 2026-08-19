@@ -199,126 +199,24 @@ message("Oria EIN-to-CCN match: ", matched_ein, " / ", nrow(hosp),
 
 # 4b. Fuzzy name matching for unmatched hospitals ---------------------------
 
-# Name preprocessing (adapted from hc-atlas/5-enrich.R)
-preprocess_name <- function(x) {
-  x %>%
-    tolower() %>%
-    str_replace_all("\\(.*?\\)", "") %>%
-    str_replace_all("\\b(inc|llc|corp|corporation|ltd|lp|co)\\b\\.?", "") %>%
-    str_replace_all("\\b(hshs|ssm|hca|banner|ascension|commonspirit|advocate|mercy|trinity|christus|providence|dignity|sutter|intermountain|kaiser|tenet|community health|lifepoint|universal health|prime healthcare|ardent|quorum)\\b", "") %>%
-    str_replace_all("\\bst\\.?\\b", "saint") %>%
-    str_replace_all("\\bmt\\.?\\b", "mount") %>%
-    str_replace_all("\\bgen\\.?\\b", "general") %>%
-    str_replace_all("\\bhosp\\.?\\b", "hospital") %>%
-    str_replace_all("\\bmed\\.?\\b", "medical") %>%
-    str_replace_all("\\bctr\\.?\\b", "center") %>%
-    str_replace_all("\\breg\\.?\\b", "regional") %>%
-    str_replace_all("\\bmem\\.?\\b", "memorial") %>%
-    str_replace_all("\\buniv\\.?\\b", "university") %>%
-    str_replace_all("\\bhlth\\.?\\b", "health") %>%
-    str_replace_all("\\bmedical center\\b", "hospital") %>%
-    str_replace_all("\\bhealth system\\b", "hospital") %>%
-    str_replace_all("[^a-z0-9 ]", "") %>%
-    # Strip generic facility terms so matching focuses on distinctive words
-    str_replace_all("\\b(hospital|medical|center|memorial|regional|general|community|health|healthcare|system|authority|district|county)\\b", "") %>%
-    str_squish()
-}
-
-jaccard_words <- function(a, b) {
-  wa <- str_split(a, "\\s+")[[1]]
-  wb <- str_split(b, "\\s+")[[1]]
-  if (length(wa) == 0 || length(wb) == 0) return(0)
-  length(intersect(wa, wb)) / length(union(wa, wb))
-}
-
 # Reference: HCRIS hospitals (most recent name per CCN)
-hcris_ref <- fread("data/output/hcris-panel.csv") %>%
-  as_tibble() %>%
-  mutate(ccn = as.character(ccn)) %>%
-  filter(acute == TRUE, !is.na(year)) %>%
-  arrange(ccn, desc(year)) %>%
-  distinct(ccn, .keep_all = TRUE) %>%
-  select(ccn, hcris_name = name, hcris_city = city, hcris_state = state) %>%
-  mutate(clean_name = preprocess_name(hcris_name),
-         clean_city = tolower(trimws(hcris_city)))
+hcris_ref <- hcris_reference()
 
 # Unmatched Oria hospitals
 unmatched <- hosp %>%
   filter(is.na(ccn)) %>%
   select(hospital_id, oria_name, oria_city = hospital_city, oria_state) %>%
-  mutate(clean_name = preprocess_name(oria_name),
-         clean_city = tolower(trimws(oria_city)))
+  mutate(clean_city = tolower(trimws(oria_city)))
 
 message("Fuzzy matching ", nrow(unmatched), " unmatched Oria hospitals against ",
         nrow(hcris_ref), " HCRIS hospitals...")
 
-# Pass 1: Jaro-Winkler with state + city blocking (looser threshold)
-fuzzy_results <- list()
-
-for (st in unique(unmatched$oria_state)) {
-  oria_st <- unmatched %>% filter(oria_state == st)
-  hcris_st <- hcris_ref %>% filter(hcris_state == st)
-  if (nrow(oria_st) == 0 || nrow(hcris_st) == 0) next
-
-  for (i in seq_len(nrow(oria_st))) {
-    # Try city match first
-    hcris_city <- hcris_st %>% filter(clean_city == oria_st$clean_city[i])
-    if (nrow(hcris_city) > 0) {
-      dists <- stringdist(oria_st$clean_name[i], hcris_city$clean_name, method = "jw")
-      scores <- 1 - dists
-      best <- which.max(scores)
-      if (scores[best] >= 0.85) {
-        fuzzy_results[[length(fuzzy_results) + 1]] <- tibble(
-          hospital_id = oria_st$hospital_id[i],
-          ccn = hcris_city$ccn[best],
-          score = scores[best],
-          strategy = "jw_state_city"
-        )
-        next
-      }
-    }
-    # Fall back to state-only with stricter threshold
-    dists <- stringdist(oria_st$clean_name[i], hcris_st$clean_name, method = "jw")
-    scores <- 1 - dists
-    best <- which.max(scores)
-    if (scores[best] >= 0.92) {
-      fuzzy_results[[length(fuzzy_results) + 1]] <- tibble(
-        hospital_id = oria_st$hospital_id[i],
-        ccn = hcris_st$ccn[best],
-        score = scores[best],
-        strategy = "jw_state_only"
-      )
-    }
-  }
-}
-
-# Pass 2: Word Jaccard with state + city blocking (for remaining unmatched)
-matched_ids <- map_int(fuzzy_results, ~ .x$hospital_id)
-still_unmatched <- unmatched %>% filter(!hospital_id %in% matched_ids)
-
-for (st in unique(still_unmatched$oria_state)) {
-  oria_st <- still_unmatched %>% filter(oria_state == st)
-  hcris_st <- hcris_ref %>% filter(hcris_state == st)
-  if (nrow(oria_st) == 0 || nrow(hcris_st) == 0) next
-
-  for (i in seq_len(nrow(oria_st))) {
-    hcris_city <- hcris_st %>% filter(clean_city == oria_st$clean_city[i])
-    if (nrow(hcris_city) > 0) {
-      scores <- map_dbl(hcris_city$clean_name, ~ jaccard_words(oria_st$clean_name[i], .x))
-      best <- which.max(scores)
-      if (scores[best] >= 0.75) {
-        fuzzy_results[[length(fuzzy_results) + 1]] <- tibble(
-          hospital_id = oria_st$hospital_id[i],
-          ccn = hcris_city$ccn[best],
-          score = scores[best],
-          strategy = "jaccard_state_city"
-        )
-      }
-    }
-  }
-}
-
-fuzzy_matches <- bind_rows(fuzzy_results)
+fuzzy_matches <- fuzzy_match_ccn(
+  unmatched %>% transmute(id = as.character(hospital_id), name = oria_name,
+                          city = oria_city, state = oria_state),
+  hcris_ref) %>%
+  mutate(hospital_id = as.integer(id)) %>%
+  select(hospital_id, ccn, score, strategy)
 
 if (nrow(fuzzy_matches) > 0) {
   # Deduplicate: one CCN per hospital_id (best score wins)
@@ -331,7 +229,8 @@ if (nrow(fuzzy_matches) > 0) {
   fuzzy_diagnostic <- fuzzy_matches %>%
     left_join(unmatched %>% select(hospital_id, oria_name, oria_city = clean_city, oria_state),
               by = "hospital_id") %>%
-    left_join(hcris_ref %>% select(ccn, hcris_name, hcris_city = clean_city, hcris_state),
+    left_join(hcris_ref %>% select(ccn, hcris_name = ref_name, hcris_city = clean_city,
+                                   hcris_state = ref_state),
               by = "ccn") %>%
     arrange(score) %>%
     select(hospital_id, oria_name, oria_city, oria_state, ccn, hcris_name, hcris_city, hcris_state,

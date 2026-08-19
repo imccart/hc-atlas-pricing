@@ -136,11 +136,18 @@ mrf_meta_from_lines <- function(lines, header_row) {
   if (length(nm) == 0 || length(vl) == 0) return(out)
 
   nm <- tolower(nm)
+  # Try the wanted names in the order given, not in the order they happen to
+  # appear in the file. hospital_address and location_name are both present in
+  # most postings, and location_name usually comes first, so a positional pick
+  # returns the facility label where the street address was wanted.
   pick <- function(want) {
-    i <- which(nm %in% want)
-    if (length(i) == 0 || i[1] > length(vl)) return(NA_character_)
-    v <- str_trim(vl[i[1]])
-    if (v == "") NA_character_ else v
+    for (w in want) {
+      i <- which(nm == w)
+      if (length(i) == 0 || i[1] > length(vl)) next
+      v <- str_trim(vl[i[1]])
+      if (v != "") return(v)
+    }
+    NA_character_
   }
 
   tibble(
