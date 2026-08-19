@@ -56,6 +56,14 @@ mrf_materialize <- function(path) {
     return(list(path = NA_character_, temp = tmp))
   }
 
+  # An Excel workbook is not a container to dig inside. Its data lives in
+  # xl/worksheets, which the packaging filter below strips, leaving nothing and
+  # reporting the file unreadable -- which is what happened to every xlsx in
+  # the archive, most of them named .xml because the extension comes from the
+  # URL. Flatten the charges sheet to CSV instead and let the normal readers
+  # take it from there.
+  if (any(members$Name == "xl/workbook.xml")) return(mrf_flatten_xlsx(zpath, tmp))
+
   # Skip Office packaging parts; take the largest remaining member
   pick <- members %>%
     filter(!str_detect(Name, "^(_rels|docProps|xl/|word/|\\[Content_Types\\])")) %>%
@@ -71,11 +79,47 @@ mrf_materialize <- function(path) {
 }
 
 
+# XLSX flattening -----------------------------------------------------------
+# Workbooks carry the same CMS columns as the CSV postings, so the cheapest
+# correct route is to write the charges sheet out as CSV in the temp directory
+# and reuse the layout detection and readers unchanged.
+
+mrf_flatten_xlsx <- function(zpath, tmp) {
+  xl <- file.path(tmp, "book.xlsx")
+  if (!file.rename(zpath, xl)) return(list(path = NA_character_, temp = tmp))
+
+  sheets <- tryCatch(excel_sheets(xl), error = function(e) character(0))
+  if (length(sheets) == 0) return(list(path = NA_character_, temp = tmp))
+
+  # Find the sheet that holds charges rather than taking the first one. These
+  # workbooks routinely lead with a disclaimer or contact tab, and a few split
+  # inpatient and outpatient across sheets.
+  pick <- sheets[1]
+  for (s in sheets) {
+    top <- tryCatch(read_excel(xl, sheet = s, n_max = 30, col_names = FALSE,
+                               col_types = "text", .name_repair = "minimal"),
+                    error = function(e) NULL)
+    if (is.null(top) || nrow(top) == 0) next
+    flat <- tolower(apply(top, 1, paste, collapse = ","))
+    if (any(str_detect(flat, "payer_name|standard_charge"))) { pick <- s; break }
+  }
+
+  dat <- tryCatch(read_excel(xl, sheet = pick, col_names = FALSE,
+                             col_types = "text", .name_repair = "minimal"),
+                  error = function(e) NULL)
+  if (is.null(dat) || nrow(dat) == 0) return(list(path = NA_character_, temp = tmp))
+
+  out <- file.path(tmp, "sheet.csv")
+  write_csv(dat, out, col_names = FALSE, na = "")
+  list(path = out, temp = tmp)
+}
+
+
 # Header inspection ---------------------------------------------------------
 # Reads the first few lines only. Truncating at the last newline keeps a
 # multibyte character from being split, which otherwise makes tolower() error.
 
-mrf_head_lines <- function(path, n_lines = 4) {
+mrf_head_lines <- function(path, n_lines = 30) {
   # readLines with skipNul is what makes this survive real files. Reading a
   # large byte buffer and calling rawToChar on it fails outright if a single
   # null byte appears anywhere in the window, which discarded plenty of files
@@ -85,7 +129,32 @@ mrf_head_lines <- function(path, n_lines = 4) {
   lines <- tryCatch(readLines(con, n = n_lines, skipNul = TRUE, warn = FALSE),
                     error = function(e) character(0))
   if (length(lines) == 0) return(character(0))
-  iconv(lines, "UTF-8", "UTF-8", sub = "")
+  # iconv hands back NA for a line it cannot convert, and an NA reaching
+  # str_starts makes the layout test error out rather than skip the line, which
+  # cost a couple of dozen otherwise readable postings. Blank them instead.
+  lines <- iconv(lines, "UTF-8", "UTF-8", sub = "")
+  replace_na(lines, "")
+}
+
+# Column names as posted are not the column names in the spec. The pipe
+# separators carry stray spaces often enough to matter ("standard_charge |
+# Aetna | PPO | negotiated_dollar", "code | 1 | type"), so squash whitespace
+# around every pipe before matching anything. Applied to detection and again to
+# the data frame the readers get back, so the two always agree.
+mrf_norm_names <- function(x) str_replace_all(str_squish(x), "\\s*\\|\\s*", "|")
+
+# Split one header line into fields. A naive split on commas is wrong here:
+# payer names routinely contain a comma inside quotes, as in
+# "standard_charge|[KAISER FOUNDATION HEALTH PLAN, INC]|...|negotiated_dollar",
+# which fragments the column and hides the pattern the layout test looks for.
+mrf_header_fields <- function(line) {
+  # na.strings = character() because scan() otherwise turns a field whose text
+  # is "NA" into a missing value, and one NA in the vector makes the any()
+  # tests below return NA rather than FALSE, which aborts detection.
+  f <- tryCatch(scan(text = line, what = "", sep = ",", quote = '"',
+                     quiet = TRUE, strip.white = TRUE, na.strings = character()),
+                error = function(e) character(0))
+  tolower(mrf_norm_names(f))
 }
 
 mrf_detect_layout <- function(path) {
@@ -100,12 +169,15 @@ mrf_detect_layout <- function(path) {
     return(list(layout = "xml_or_html", header_row = NA_integer_))
   }
 
-  # The CMS data header is usually line 3 (after the two metadata rows) but a
-  # few files put it on line 1. Take whichever of the first four lines looks
-  # like a data header.
-  for (i in seq_len(min(4, length(lines)))) {
-    hl <- tolower(str_replace_all(str_split(lines[i], ",")[[1]], '"', ""))
-    if (any(str_detect(hl, "^payer_name$"))) return(list(layout = "tall", header_row = i))
+  # The CMS data header is usually line 3, after the two metadata rows, but a
+  # quoted hospital name containing a newline pushes it down an unpredictable
+  # number of lines, so scan a wide window rather than assuming a position.
+  # header_row stays a physical line number because that is what fread's skip
+  # counts.
+  for (i in seq_len(min(20, length(lines)))) {
+    hl <- mrf_header_fields(lines[i])
+    if (length(hl) == 0) next
+    if (any(hl == "payer_name")) return(list(layout = "tall", header_row = i))
     if (any(str_detect(hl, "^standard_charge\\|.+\\|negotiated_dollar$"))) {
       return(list(layout = "wide", header_row = i))
     }
@@ -129,10 +201,17 @@ mrf_meta_from_lines <- function(lines, header_row) {
                 version = NA_character_)
   if (is.na(header_row) || header_row < 3 || length(lines) < 2) return(out)
 
-  nm <- tryCatch(scan(text = lines[1], what = "", sep = ",", quote = '"',
-                      quiet = TRUE, strip.white = TRUE), error = function(e) character(0))
-  vl <- tryCatch(scan(text = lines[2], what = "", sep = ",", quote = '"',
-                      quiet = TRUE, strip.white = TRUE), error = function(e) character(0))
+  nm <- tryCatch(scan(text = lines[1], what = "", sep = ",", quote = '"', quiet = TRUE,
+                      strip.white = TRUE, na.strings = character()),
+                 error = function(e) character(0))
+  # The values record is everything between the names and the data header. It
+  # is usually one line, but a quoted hospital name with a newline in it splits
+  # the record across several, and reading only lines[2] then returns a
+  # fragment. Rejoin on a space so the quoted fields stay intact.
+  vl <- tryCatch(scan(text = paste(lines[2:(header_row - 1)], collapse = " "),
+                      what = "", sep = ",", quote = '"', quiet = TRUE,
+                      strip.white = TRUE, na.strings = character()),
+                 error = function(e) character(0))
   if (length(nm) == 0 || length(vl) == 0) return(out)
 
   nm <- tolower(nm)
@@ -229,9 +308,16 @@ mrf_payer_type <- function(payer_category) {
 # Tall reader ---------------------------------------------------------------
 
 mrf_read_tall <- function(path, header_row) {
+  # sep and header both have to be stated. Left to guess, fread reads a header
+  # like "description ,code |1,..." as space-delimited and returns one mangled
+  # column, and with fill = TRUE it treats a header narrower than the widest
+  # data row as data, naming the columns V1..Vn. Either way every column name
+  # in the file is lost. Detection has already parsed this header as CSV, so
+  # comma is known good by the time we get here.
   dt <- fread(path, skip = header_row - 1, showProgress = FALSE,
-              colClasses = "character", fill = TRUE)
+              colClasses = "character", fill = TRUE, header = TRUE, sep = ",")
   if (nrow(dt) == 0) return(NULL)
+  setnames(dt, mrf_norm_names(names(dt)))
 
   codes <- mrf_stack_codes(dt)
   if (is.null(codes) || nrow(codes) == 0) return(NULL)
@@ -263,9 +349,16 @@ mrf_read_tall <- function(path, header_row) {
 # column with the same payer-plan key.
 
 mrf_read_wide <- function(path, header_row) {
+  # sep and header both have to be stated. Left to guess, fread reads a header
+  # like "description ,code |1,..." as space-delimited and returns one mangled
+  # column, and with fill = TRUE it treats a header narrower than the widest
+  # data row as data, naming the columns V1..Vn. Either way every column name
+  # in the file is lost. Detection has already parsed this header as CSV, so
+  # comma is known good by the time we get here.
   dt <- fread(path, skip = header_row - 1, showProgress = FALSE,
-              colClasses = "character", fill = TRUE)
+              colClasses = "character", fill = TRUE, header = TRUE, sep = ",")
   if (nrow(dt) == 0) return(NULL)
+  setnames(dt, mrf_norm_names(names(dt)))
 
   codes <- mrf_stack_codes(dt)
   if (is.null(codes) || nrow(codes) == 0) return(NULL)

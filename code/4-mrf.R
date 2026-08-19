@@ -127,32 +127,49 @@ if (nrow(todo) > 0) {
   json_meta <- if (is.null(json_rates)) NULL else attr(json_rates, "meta")
   if (!is.null(json_rates)) json_rates <- json_rates %>% rename(unit = ccn)
 
-  rates <- bind_rows(csv_rates, json_rates) %>%
-    left_join(todo %>% select(unit, folder, ccn), by = "unit") %>%
-    select(unit, folder, ccn, code, code_type, label, setting, rate_category,
-           standard_charge, payer, plan, payer_category, methodology_normalized,
-           payer_type)
+  rates <- bind_rows(csv_rates, json_rates)
 
-  # append only onto a file that exists: write_csv(append = TRUE) omits the
-  # header, so on a clean rebuild an unconditional TRUE writes headerless CSVs.
-  write_csv(rates, "data/output/mrf-hospital-rates.csv",
-            append = file.exists("data/output/mrf-hospital-rates.csv"))
+  # A batch can produce no rates at all -- a re-parse of postings that turn out
+  # to be chargemasters is the normal case -- and an empty bind_rows has no
+  # columns to join on. Status is still written, so those postings count as
+  # read and the resume guard does not offer them again.
+  if (nrow(rates) > 0) {
+    rates <- rates %>%
+      left_join(todo %>% select(unit, folder, ccn), by = "unit") %>%
+      select(unit, folder, ccn, code, code_type, label, setting, rate_category,
+             standard_charge, payer, plan, payer_category, methodology_normalized,
+             payer_type)
+
+    # append only onto a file that exists: write_csv(append = TRUE) omits the
+    # header, so on a clean rebuild an unconditional TRUE writes headerless CSVs.
+    write_csv(rates, "data/output/mrf-hospital-rates.csv",
+              append = file.exists("data/output/mrf-hospital-rates.csv"))
+  }
+
   write_csv(bind_rows(status), "data/output/mrf-parse-status.csv",
             append = file.exists("data/output/mrf-parse-status.csv"))
   message("Appended ", format(nrow(rates), big.mark = ","), " rows from ",
-          n_distinct(rates$unit), " postings")
+          if (nrow(rates) == 0) 0 else n_distinct(rates$unit), " postings")
 
   # Identity as each posting declares it, rebuilt over the whole status file so
   # it stays consistent with what has been parsed so far. Folders already named
   # after a CCN need nothing further; the rest are resolved from npi or
   # hospital_name later.
+  # The existing file goes in last and loses ties. It is here because JSON
+  # postings declare themselves only through json_meta, which exists only on a
+  # run that actually parsed JSON; rebuilding from the status file alone drops
+  # every JSON identity as soon as a later run re-reads some other subset.
   identity <- bind_rows(
     read_csv("data/output/mrf-parse-status.csv", show_col_types = FALSE) %>%
       mutate(folder = if_else(is.na(folder), "NA", folder)) %>%
       select(unit, folder, hospital_name, npi),
     if (is.null(json_meta)) NULL else
       json_meta %>% transmute(unit = ccn, folder = str_remove(unit, "/.*$"),
-                              hospital_name, npi)
+                              hospital_name, npi),
+    if (!file.exists("data/output/mrf-hospital-identity.csv")) NULL else
+      read_csv("data/output/mrf-hospital-identity.csv",
+               col_types = cols(.default = col_character())) %>%
+        select(unit, folder, hospital_name, npi)
   ) %>%
     filter(!is.na(hospital_name) | !is.na(npi)) %>%
     distinct(unit, .keep_all = TRUE) %>%
@@ -171,18 +188,32 @@ if (nrow(todo) > 0) {
 
 xwalk <- read_csv("../hc-atlas/data/output/npi-ccn-crosswalk-enriched.csv",
                   col_types = cols(.default = col_character())) %>%
-  select(npi, xw_ccn = ccn, xw_category = category)
+  select(npi, xw_ccn = ccn)
+
+# A posting can declare one NPI per campus covered by the filing, pipe-joined
+# into a single header field, so the raw string matches nothing. Split them and
+# take the match only where every NPI the crosswalk recognizes points at the
+# same CCN; a filing spanning two hospitals is left for the name pass rather
+# than pinned to an arbitrary one of its campuses.
+npi_ccn <- read_csv("data/output/mrf-hospital-identity.csv",
+                    col_types = cols(.default = col_character())) %>%
+  select(unit, npi) %>%
+  filter(!is.na(npi)) %>%
+  separate_rows(npi, sep = "\\|") %>%
+  mutate(npi = str_trim(npi)) %>%
+  filter(npi != "") %>%
+  inner_join(xwalk, by = "npi") %>%
+  distinct(unit, xw_ccn) %>%
+  add_count(unit) %>%
+  filter(n == 1) %>%
+  select(unit, xw_ccn)
 
 # Start from every parsed posting, not from the identity file: a folder already
 # named after a CCN needs no header at all, and 1,886 postings declared neither
 # a name nor an NPI. The crosswalk only fills the gaps the folder name leaves.
 resolved <- targets %>%
   select(unit, folder, ccn) %>%
-  left_join(read_csv("data/output/mrf-hospital-identity.csv",
-                     col_types = cols(.default = col_character())) %>%
-              select(unit, npi),
-            by = "unit") %>%
-  left_join(xwalk, by = "npi") %>%
+  left_join(npi_ccn, by = "unit") %>%
   mutate(from_crosswalk = is.na(ccn) & !is.na(xw_ccn),
          ccn = coalesce(ccn, xw_ccn))
 
@@ -196,14 +227,20 @@ message("CCN from the folder name or the NPI crosswalk: ",
 # on name the same way the Oria path does. Only postings that produced rates
 # are worth the read.
 
-if (!file.exists("data/output/mrf-hospital-address.csv")) {
-  need_addr <- resolved %>%
-    filter(is.na(ccn)) %>%
-    inner_join(read_csv("data/output/mrf-parse-status.csv", show_col_types = FALSE) %>%
-                 filter(n_rows > 0) %>% select(unit),
-               by = "unit") %>%
-    left_join(targets %>% select(unit, path), by = "unit")
+# Top up rather than rebuild. A re-parse leaves newly readable postings without
+# an address, and an all-or-nothing guard would either skip them or re-read
+# every header already on file.
+have_addr <- if (file.exists("data/output/mrf-hospital-address.csv"))
+  read_csv("data/output/mrf-hospital-address.csv", show_col_types = FALSE)$unit else character(0)
 
+need_addr <- resolved %>%
+  filter(is.na(ccn), !unit %in% have_addr) %>%
+  inner_join(read_csv("data/output/mrf-parse-status.csv", show_col_types = FALSE) %>%
+               filter(n_rows > 0) %>% select(unit),
+             by = "unit") %>%
+  left_join(targets %>% select(unit, path), by = "unit")
+
+if (nrow(need_addr) > 0) {
   message("Reading headers for ", nrow(need_addr), " unmatched postings...")
 
   addr <- vector("list", nrow(need_addr))
@@ -218,7 +255,8 @@ if (!file.exists("data/output/mrf-hospital-address.csv")) {
                                   hospital_name = NA_character_, address = NA_character_))
   }
 
-  write_csv(bind_rows(addr), "data/output/mrf-hospital-address.csv")
+  write_csv(bind_rows(addr), "data/output/mrf-hospital-address.csv",
+            append = file.exists("data/output/mrf-hospital-address.csv"))
 }
 
 hcris_ref <- hcris_reference()
