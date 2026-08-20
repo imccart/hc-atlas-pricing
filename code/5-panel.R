@@ -47,15 +47,31 @@ message("RAND joined: ", format(n_rand, big.mark = ","), " rows with RAND data")
 # 3. Join Oria summary -------------------------------------------------------
 
 oria <- read_csv("data/output/oria-hospital-summary.csv", show_col_types = FALSE) %>%
-  mutate(ccn = as.character(ccn))
+  mutate(ccn = as.character(ccn), year = year(price_date))
 
-# Oria is cross-sectional (no year dimension), so it attaches to all years
+# Dated on the hospital's own last_updated_on, the same key as the own archive,
+# so it joins on year. It used to attach to every year, which put a rate posted
+# in 2025 into 2010 and made the column look like a hospital-year series when it
+# was one cross-section repeated 16 times.
+oria_annual <- oria %>%
+  group_by(ccn, year) %>%
+  slice_max(price_date, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+# Same carry-in as the own archive below. The spine has 5,911 rows in 2024 and
+# 56 in 2025 because cost reports lag by a couple of years, while most Oria
+# postings are dated 2025, so an inner join on the spine would drop two thirds
+# of them and look like dating cost the coverage.
 panel <- panel %>%
-  left_join(oria, by = "ccn")
+  bind_rows(oria_annual %>%
+              select(ccn, year) %>%
+              anti_join(panel, by = c("ccn", "year"))) %>%
+  left_join(oria_annual, by = c("ccn", "year"))
 
 n_oria <- sum(!is.na(panel$oria_median_rate))
 message("Oria joined: ", format(n_oria, big.mark = ","), " rows with Oria data (",
-        n_distinct(panel$ccn[!is.na(panel$oria_median_rate)]), " hospitals)")
+        n_distinct(panel$ccn[!is.na(panel$oria_median_rate)]), " hospitals, ",
+        min(oria_annual$year), "-", max(oria_annual$year), ")")
 
 # 4. Join own-archive MRF summary --------------------------------------------
 # Same construction as the Oria columns (see code/helpers/summarize.R), built
@@ -100,9 +116,17 @@ message("  With HCRIS price: ", format(sum(!is.na(panel$hcris_price)), big.mark 
 message("  With RAND price:  ", format(sum(!is.na(panel$rand_rp_combined)), big.mark = ","))
 message("  With Oria rates:  ", format(sum(!is.na(panel$oria_median_rate)), big.mark = ","))
 message("  With MRF rates:   ", format(sum(!is.na(panel$mrf_median_rate)), big.mark = ","))
-message("  With all three:   ", format(sum(!is.na(panel$hcris_price) &
-                                            !is.na(panel$rand_rp_combined) &
-                                            !is.na(panel$oria_median_rate)), big.mark = ","))
+# The four measures now cover different periods rather than overlapping
+# everywhere, which is the point of dating them: RAND runs 2015-2022, HCRIS
+# 2010-2024, and both MRF sources 2022 on. A count of rows carrying all of them
+# is therefore near zero by construction and says nothing, so report the span of
+# each instead.
+walk(c("hcris_price", "rand_rp_combined", "oria_median_rate", "mrf_median_rate"),
+     function(v) {
+       yr <- panel$year[!is.na(panel[[v]])]
+       message("  ", str_pad(v, 18, "right"), format(length(yr), big.mark = ","),
+               " rows, ", min(yr), "-", max(yr))
+     })
 
 write_csv(panel, "data/output/hospital-price-panel.csv")
 message("\nWrote data/output/hospital-price-panel.csv")

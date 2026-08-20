@@ -16,9 +16,14 @@ if (!file.exists("data/output/oria-hospital.csv")) {
 
   con_meta <- dbConnect(duckdb(), dbdir = "data/input/oria/mrf_lake.duckdb", read_only = TRUE)
 
+  # last_updated_on is the hospital's own version date, the same field the own
+  # archive is keyed on, and Oria carries it for 5,391 of 5,419 completed
+  # hospitals. Without it the Oria measures have no date and attach to every
+  # year of the panel, which asserts that a rate posted in 2025 was in force in
+  # 2010. Take it here so both MRF sources are dated the same way.
   hosp <- dbGetQuery(con_meta, "
     SELECT hospital_id, hospital_name, hospital_address, hospital_city,
-           hospital_state, total_charges_count, status
+           hospital_state, last_updated_on, version, total_charges_count, status
     FROM hospitals
     WHERE status = 'completed'
   ") %>% as_tibble()
@@ -181,8 +186,9 @@ rates <- rates %>%
 hosp <- fread("data/output/oria-hospital.csv") %>%
   as_tibble() %>%
   rename(oria_name = hospital_name, oria_state = hospital_state) %>%
-  mutate(ein = as.character(ein)) %>%
-  select(hospital_id, oria_name, hospital_city, oria_state, ein)
+  mutate(ein = as.character(ein),
+         price_date = mrf_parse_date(as.character(last_updated_on))) %>%
+  select(hospital_id, oria_name, hospital_city, oria_state, ein, price_date)
 
 crosswalk_ein <- fread("../hc-atlas/data/output/npi-ccn-crosswalk-enriched.csv") %>%
   as_tibble() %>%
@@ -255,9 +261,10 @@ message("Total Oria-to-CCN: ", matched_total, " / ", nrow(hosp),
 # 5. Detailed output: hospital × service × payer ----------------------------
 
 rates_detail <- rates %>%
-  inner_join(hosp %>% select(hospital_id, oria_name, oria_state, ccn),
+  inner_join(hosp %>% select(hospital_id, oria_name, oria_state, ccn, price_date),
              by = "hospital_id") %>%
-  select(hospital_id, ccn, oria_name, oria_state,
+  filter(!is.na(price_date)) %>%
+  select(hospital_id, ccn, oria_name, oria_state, price_date,
          code, code_type, label, setting,
          rate_category, standard_charge,
          payer, plan, payer_category,
@@ -269,13 +276,21 @@ message("Wrote data/output/oria-hospital-rates.csv: ",
 
 # 6. Hospital-level summary for panel join -----------------------------------
 
-# One row per CCN, commercial negotiated rates only, plus the standardized
-# eight-DRG basket price and commercial-to-Medicare ratio. The summary itself
-# lives in code/helpers/summarize.R, shared with 4-mrf.R so the Oria columns and
-# the own-archive columns are built the same way and stay comparable.
+# One row per CCN and posting date, commercial negotiated rates only, plus the
+# standardized eight-DRG basket price and commercial-to-Medicare ratio. The
+# summary itself lives in code/helpers/summarize.R, shared with 4-mrf.R so the
+# Oria columns and the own-archive columns are built the same way and stay
+# comparable. Oria holds one MRF per hospital, so dating it adds a column
+# rather than rows — but it is the column that stops the panel asserting a 2025
+# rate was in force in 2010.
 
-oria_summary <- summarize_hospital_rates(rates_detail, prefix = "oria")
+oria_summary <- summarize_hospital_rates(rates_detail, prefix = "oria",
+                                         keys = c("ccn", "price_date"),
+                                         date_col = "price_date")
 
 write_csv(oria_summary, "data/output/oria-hospital-summary.csv")
 message("Wrote data/output/oria-hospital-summary.csv: ",
-        format(nrow(oria_summary), big.mark = ","), " hospitals with CCN match")
+        format(nrow(oria_summary), big.mark = ","), " hospital-dates, ",
+        n_distinct(oria_summary$ccn), " hospitals, ",
+        format(min(oria_summary$price_date)), " to ",
+        format(max(oria_summary$price_date)))
