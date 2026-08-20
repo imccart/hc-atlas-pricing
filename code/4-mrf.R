@@ -57,25 +57,30 @@ inv <- read_csv("data/output/mrf-file-inventory.csv", show_col_types = FALSE,
 # each file's own header on the same pass (see mrf_meta_from_lines) and written
 # beside the rates for a later name/NPI match to resolve.
 
-# The unit of parsing is the hospital, which is the folder everywhere except in
-# the NA bucket. That one directory holds every capture whose identity never
-# resolved, so it mixes thousands of different hospitals under a single name.
-# Taking the most recent posting per folder there would read one file and throw
-# the rest away, so inside NA the unit is the distinct content hash instead.
+# The unit of parsing is the posting, meaning a distinct content hash within a
+# folder. Reading only the newest posting per hospital would give one price per
+# hospital and no way to follow prices as they change, which is what the panel
+# is for. The hash is what makes this cheap: a hospital that republishes an
+# unchanged file re-uses its hash, so a second posting means the content really
+# differs. Keeping the earliest capture of each hash dates it to when we first
+# saw that content rather than to the most recent re-download.
 targets <- inv %>%
-  mutate(unit = if_else(folder == "NA", paste(folder, sha8, sep = "/"), folder)) %>%
+  mutate(unit = paste(folder, sha8, sep = "/")) %>%
   group_by(unit) %>%
-  slice_max(file_date, n = 1, with_ties = FALSE) %>%
+  slice_min(file_date, n = 1, with_ties = FALSE) %>%
   ungroup() %>%
   transmute(unit, folder, fname, file_date, sha8,
             ccn = if_else(str_detect(folder, "^[0-9]{5}[0-9A-Z]$"), folder, NA_character_),
             path = file.path(mrf_archive, folder, fname))
 
-# Units already in the parse status have been read. Only the NA bucket is new
-# on this pass, but keying the guard on the status file rather than on the NA
-# name means a grown archive also picks up where the last run stopped.
+# Units already in the parse status have been read, so keying the guard on that
+# file means a grown archive picks up where the last run stopped. A unit marked
+# unreachable is the exception: it was never actually read, so it is left out of
+# the guard and tried again.
 done <- if (file.exists("data/output/mrf-parse-status.csv"))
-  read_csv("data/output/mrf-parse-status.csv", show_col_types = FALSE)$unit else character(0)
+  read_csv("data/output/mrf-parse-status.csv", show_col_types = FALSE) %>%
+    filter(layout != "unreachable") %>%
+    pull(unit) else character(0)
 
 todo <- targets %>% filter(!unit %in% done)
 
@@ -96,10 +101,31 @@ if (nrow(todo) > 0) {
   json_units <- character(0)
   status     <- vector("list", nrow(todo))
 
+  # A file that cannot be opened at all comes back carrying only layout and
+  # reason, so a metadata field pulled off it is absent rather than NA. Status
+  # is appended to a CSV, and a batch missing a column would write a short
+  # header and misalign every later append.
+  field1 <- function(x, nm) if (is.null(x[[nm]])) NA_character_ else as.character(x[[nm]][1])
+
   t0 <- Sys.time()
+  # A dropped share reports every remaining posting as unreachable in
+  # milliseconds, so a run that keeps going finishes early, exits clean, and
+  # writes a panel missing most of its hospitals. Stop instead, keeping whatever
+  # was read; the next run resumes from there.
+  aborted <- FALSE
+  n_gone  <- 0L
+
   for (i in seq_len(nrow(todo))) {
     r <- tryCatch(mrf_read_file(todo$path[i]),
                   error = function(e) tibble(layout = "error", reason = conditionMessage(e)))
+
+    n_gone <- if (identical(r$layout[1], "unreachable")) n_gone + 1L else 0L
+    if (n_gone >= 50) {
+      aborted <- TRUE
+      message("\nArchive unreachable for 50 postings in a row, stopping at ",
+              todo$path[i])
+      break
+    }
 
     if (identical(r$layout[1], "json")) {
       json_paths <- c(json_paths, todo$path[i])
@@ -107,10 +133,17 @@ if (nrow(todo) > 0) {
     } else if (is.na(r$reason[1])) {
       csv_rates[[i]] <- r %>% mutate(unit = todo$unit[i])
     }
+    # last_updated_on and version ride along here rather than in a separate
+    # read. They are already on every row mrf_read_file returns, and status is
+    # the one per-posting table, so this is where the panel gets its date.
     status[[i]] <- tibble(unit = todo$unit[i], folder = todo$folder[i],
+                          file_date = todo$file_date[i],
                           layout = r$layout[1],
                           reason = r$reason[1], n_rows = sum(is.na(r$reason)),
-                          hospital_name = r$hospital_name[1], npi = r$npi[1])
+                          hospital_name = field1(r, "hospital_name"),
+                          npi = field1(r, "npi"),
+                          last_updated_on = field1(r, "last_updated_on"),
+                          version = field1(r, "version"))
 
     if (i %% 100 == 0) {
       el <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
@@ -146,7 +179,24 @@ if (nrow(todo) > 0) {
               append = file.exists("data/output/mrf-hospital-rates.csv"))
   }
 
-  write_csv(bind_rows(status), "data/output/mrf-parse-status.csv",
+  # A JSON posting declares itself only through the python batch, which runs
+  # after the loop, so its status row leaves the loop with no name, NPI, date or
+  # version. Fill those in here rather than reading the files a second time.
+  status <- bind_rows(status)
+  if (!is.null(json_meta)) {
+    status <- status %>%
+      left_join(json_meta %>%
+                  transmute(unit = ccn, j_name = hospital_name, j_npi = npi,
+                            j_last = last_updated_on, j_version = version),
+                by = "unit") %>%
+      mutate(hospital_name   = coalesce(hospital_name, j_name),
+             npi             = coalesce(npi, j_npi),
+             last_updated_on = coalesce(last_updated_on, j_last),
+             version         = coalesce(version, j_version)) %>%
+      select(-j_name, -j_npi, -j_last, -j_version)
+  }
+
+  write_csv(status, "data/output/mrf-parse-status.csv",
             append = file.exists("data/output/mrf-parse-status.csv"))
   message("Appended ", format(nrow(rates), big.mark = ","), " rows from ",
           if (nrow(rates) == 0) 0 else n_distinct(rates$unit), " postings")
@@ -178,6 +228,14 @@ if (nrow(todo) > 0) {
   write_csv(identity, "data/output/mrf-hospital-identity.csv")
   message("Identity captured for ", format(nrow(identity), big.mark = ","),
           " postings (", sum(is.na(identity$ccn)), " still needing a CCN match)")
+
+  # Everything read up to the break is on disk, so stop here rather than build a
+  # summary and a panel out of a fraction of the archive.
+  if (aborted) {
+    stop("Archive went away mid-run. Rates and status for the postings read so ",
+         "far are saved; re-run once \\\\ian-desktop-02 is reachable and the ",
+         "parse will resume from there.")
+  }
 }
 
 # 3. Resolve identity to a CCN -----------------------------------------------
@@ -221,6 +279,29 @@ message("CCN from the folder name or the NPI crosswalk: ",
         sum(!is.na(resolved$ccn)), " postings (",
         sum(resolved$from_crosswalk), " through the crosswalk)")
 
+# Now that a hospital contributes several postings, identity carries across
+# them. Every folder except NA is one hospital, so a CCN found for any of its
+# postings applies to the rest, which matters because only some headers in a
+# folder carry an NPI and a hospital whose identity flickered between postings
+# would appear as a price series with holes in it. Fold in only where the
+# folder's identified postings agree, and before the address pass below, so the
+# postings this resolves are never read a second time.
+folder_ccn <- resolved %>%
+  filter(folder != "NA", !is.na(ccn)) %>%
+  distinct(folder, ccn) %>%
+  add_count(folder) %>%
+  filter(n == 1) %>%
+  select(folder, folder_ccn = ccn)
+
+resolved <- resolved %>%
+  left_join(folder_ccn, by = "folder") %>%
+  mutate(from_folder = is.na(ccn) & !is.na(folder_ccn),
+         ccn = coalesce(ccn, folder_ccn)) %>%
+  select(-folder_ccn)
+
+message("  plus ", sum(resolved$from_folder),
+        " from another posting in the same folder")
+
 # 3b. Name matching for what the crosswalk cannot reach ----------------------
 # What is left either declares an NPI that hc-atlas does not carry or declares
 # no NPI at all. Their headers do carry a street address, so read it and match
@@ -236,7 +317,7 @@ have_addr <- if (file.exists("data/output/mrf-hospital-address.csv"))
 need_addr <- resolved %>%
   filter(is.na(ccn), !unit %in% have_addr) %>%
   inner_join(read_csv("data/output/mrf-parse-status.csv", show_col_types = FALSE) %>%
-               filter(n_rows > 0) %>% select(unit),
+               filter(n_rows > 0) %>% distinct(unit),
              by = "unit") %>%
   left_join(targets %>% select(unit, path), by = "unit")
 
@@ -320,14 +401,35 @@ message("Fuzzy name match: ", sum(name_matches$applied), " applied, ",
 resolved <- resolved %>% filter(!is.na(ccn))
 message("CCN resolved for ", format(nrow(resolved), big.mark = ","), " postings in total")
 
-posting_date <- inv %>%
-  mutate(unit = if_else(folder == "NA", paste(folder, sha8, sep = "/"), folder)) %>%
-  group_by(unit) %>%
-  summarise(file_date = max(file_date), .groups = "drop")
+# 3c. Date each posting ------------------------------------------------------
+# The panel is keyed on what the prices reflect, not on when the scraper found
+# them. last_updated_on is the hospital's own statement of that date and is on
+# roughly four postings in five; the rest fall back to the capture date, which
+# date_source records so they can be dropped. A version date after the capture
+# is a forward-dated effective date rather than a date the prices were in force,
+# so it falls back as well.
 
-# 4. Hospital-level summary --------------------------------------------------
+# A unit that was unreachable on one run and read on a later one has two status
+# rows. Drop the unreachable one and keep a single row per unit, since this
+# table joins onto the rates and a duplicate here would duplicate prices.
+price_date <- read_csv("data/output/mrf-parse-status.csv", show_col_types = FALSE) %>%
+  filter(layout != "unreachable") %>%
+  distinct(unit, .keep_all = TRUE) %>%
+  transmute(unit,
+            captured = as.Date(file_date),
+            posted   = mrf_parse_date(last_updated_on),
+            posted   = if_else(!is.na(posted) & posted > captured, as.Date(NA), posted),
+            price_date  = coalesce(posted, captured),
+            date_source = if_else(is.na(posted), "captured", "posted"))
+
+message("Posting dates: ", sum(price_date$date_source == "posted"),
+        " from the hospital's own last_updated_on, ",
+        sum(price_date$date_source == "captured"), " falling back to capture date")
+
+# 4. Hospital x posting-date summary -----------------------------------------
 # Same summary code as the Oria path, so the mrf_ columns line up with the
-# oria_ ones already in the panel.
+# oria_ ones already in the panel. Oria has no version dimension and stays one
+# row per hospital; this one is one row per hospital per posting date.
 
 rates <- read_csv("data/output/mrf-hospital-rates.csv",
                   col_types = cols(ccn = col_character(), code = col_character(),
@@ -339,31 +441,37 @@ rates <- rates %>%
   mutate(across(any_of(c("payer", "plan", "setting", "label")), mrf_clean_text))
 
 # Take the CCN from the resolution above, not from the folder name. The inner
-# join also drops the postings that still have no identity.
+# joins also drop the postings that still have no identity and, since every
+# parsed posting has a status row, nothing is lost on the date side.
 rates <- rates %>%
   select(-ccn) %>%
-  inner_join(resolved %>% select(unit, ccn), by = "unit")
+  inner_join(resolved %>% select(unit, ccn), by = "unit") %>%
+  inner_join(price_date %>% select(unit, price_date, date_source), by = "unit")
 
-# One posting per hospital, the most recent, keeping the cross-sectional shape
-# of the Oria summary. A hospital that posted under its own CCN folder and also
-# landed in the NA bucket is two postings at this point. Choose among the
-# postings that actually yielded rates: the newer capture is sometimes one that
-# parsed to nothing, and picking it on date alone drops the hospital entirely.
-keep <- rates %>%
-  distinct(ccn, unit) %>%
-  left_join(posting_date, by = "unit") %>%
-  group_by(ccn) %>%
-  slice_max(file_date, n = 1, with_ties = FALSE) %>%
-  ungroup() %>%
-  select(unit, ccn)
+message("Rates cover ", format(n_distinct(rates$ccn), big.mark = ","),
+        " hospitals across ", format(nrow(distinct(rates, ccn, price_date)), big.mark = ","),
+        " hospital-dates")
 
-rates <- rates %>% semi_join(keep, by = c("unit", "ccn"))
+mrf_summary <- summarize_hospital_rates(rates, prefix = "mrf",
+                                        keys = c("ccn", "price_date"),
+                                        date_col = "price_date")
 
-message("Rates cover ", format(nrow(keep), big.mark = ","),
-        " hospitals after keeping the most recent posting each")
-
-mrf_summary <- summarize_hospital_rates(rates, prefix = "mrf")
+# Two postings can share a hospital and a date, either because the file landed
+# in both a CCN folder and the NA bucket or because a hospital revised its file
+# without moving its own version date. They are already pooled in the summary;
+# these columns say how many rows went in and whether any of them was dated by
+# the hospital rather than by our capture.
+mrf_summary <- mrf_summary %>%
+  left_join(rates %>%
+              group_by(ccn, price_date) %>%
+              summarize(mrf_n_postings = n_distinct(unit),
+                        mrf_date_source = if_else(any(date_source == "posted"),
+                                                  "posted", "captured"),
+                        .groups = "drop"),
+            by = c("ccn", "price_date"))
 
 write_csv(mrf_summary, "data/output/mrf-hospital-summary.csv")
 message("Wrote data/output/mrf-hospital-summary.csv: ",
-        format(nrow(mrf_summary), big.mark = ","), " hospitals")
+        format(nrow(mrf_summary), big.mark = ","), " hospital-dates, ",
+        format(n_distinct(mrf_summary$ccn), big.mark = ","), " hospitals, ",
+        sum(mrf_summary$mrf_date_source == "posted"), " dated by the hospital")

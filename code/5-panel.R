@@ -59,18 +59,37 @@ message("Oria joined: ", format(n_oria, big.mark = ","), " rows with Oria data (
 
 # 4. Join own-archive MRF summary --------------------------------------------
 # Same construction as the Oria columns (see code/helpers/summarize.R), built
-# from our own capture of the hospital postings rather than Trilliant's. Also
-# cross-sectional, so it attaches to all years.
+# from our own capture of the hospital postings rather than Trilliant's. Unlike
+# Oria this one is dated, so it joins on year instead of attaching to all of
+# them. The date is the hospital's own last_updated_on where it gave one.
 
 mrf <- read_csv("data/output/mrf-hospital-summary.csv", show_col_types = FALSE) %>%
-  mutate(ccn = as.character(ccn))
+  mutate(ccn = as.character(ccn), year = year(price_date))
 
+# A hospital can post more than once inside a year. Keep the last version of the
+# year, which is the price in force at year end, rather than averaging versions
+# that were never in force at the same time.
+mrf_annual <- mrf %>%
+  group_by(ccn, year) %>%
+  slice_max(price_date, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+# Postings run past the last cost-report year, so an inner join on the spine
+# would silently drop the most recent prices in the archive. Carry those
+# hospital-years in with the HCRIS columns empty.
 panel <- panel %>%
-  left_join(mrf, by = "ccn")
+  bind_rows(mrf_annual %>%
+              select(ccn, year) %>%
+              anti_join(panel, by = c("ccn", "year"))) %>%
+  left_join(mrf_annual, by = c("ccn", "year"))
 
 n_mrf <- sum(!is.na(panel$mrf_median_rate))
 message("MRF joined: ", format(n_mrf, big.mark = ","), " rows with own-archive data (",
-        n_distinct(panel$ccn[!is.na(panel$mrf_median_rate)]), " hospitals)")
+        n_distinct(panel$ccn[!is.na(panel$mrf_median_rate)]), " hospitals, ",
+        min(mrf_annual$year), "-", max(mrf_annual$year), ")")
+message("  Hospitals with the same basket priced in 2 or more years: ",
+        mrf_annual %>% filter(!is.na(mrf_std_price)) %>% count(ccn) %>%
+          filter(n >= 2) %>% nrow())
 
 # 4. Summary and write -------------------------------------------------------
 

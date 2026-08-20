@@ -239,6 +239,26 @@ mrf_meta_from_lines <- function(lines, header_row) {
 }
 
 
+# Posting date --------------------------------------------------------------
+# last_updated_on is the hospital's own statement of what its prices reflect,
+# and is what the panel is keyed on. Vendors write it as ISO, as US m/d/Y, and
+# occasionally with a time appended, so try the forms rather than one format.
+
+mrf_parse_date <- function(x) {
+  iso <- str_extract(x, "[0-9]{4}-[0-9]{2}-[0-9]{2}")
+  out <- suppressWarnings(as.Date(iso))
+
+  us <- str_extract(x, "[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}")
+  out[is.na(out)] <- suppressWarnings(as.Date(us[is.na(out)], format = "%m/%d/%Y"))
+
+  # A date before the price transparency rule took effect is a template default
+  # or a typo, not a price date. Anything the caller rejects falls back to the
+  # capture date, so returning NA here is the signal to do that.
+  out[!is.na(out) & out < as.Date("2019-01-01")] <- NA
+  out
+}
+
+
 # Code extraction -----------------------------------------------------------
 # CMS files carry up to several code slots per row (code|1, code|1|type, ...).
 # Only one of them is the billing code we want, so stack the slots and keep the
@@ -467,6 +487,14 @@ mrf_read_file <- function(path) {
   if (!is.null(mat$temp)) on.exit(unlink(mat$temp, recursive = TRUE), add = TRUE)
 
   if (is.na(mat$path)) {
+    # A file that is not there at all means the archive share dropped out, not a
+    # posting we are unable to read, and the two must stay distinct. The resume
+    # guard treats any unit with a status row as finished, so filing a network
+    # blip as a parse outcome would make it permanent: one outage silently costs
+    # those hospitals from every later build.
+    if (!file.exists(path)) {
+      return(tibble(layout = "unreachable", reason = "archive not reachable"))
+    }
     return(tibble(layout = "zip_unreadable", reason = "could not extract zip member"))
   }
   read_path <- mat$path
