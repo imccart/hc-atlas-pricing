@@ -426,6 +426,15 @@ message("Posting dates: ", sum(price_date$date_source == "posted"),
         " from the hospital's own last_updated_on, ",
         sum(price_date$date_source == "captured"), " falling back to capture date")
 
+# The posting key: which hospital each posting belongs to and what date its
+# prices carry. Resolving it costs the whole of §3 and §3b, so write it out —
+# anything working from the rate rows needs it, and re-deriving it in a second
+# script is how the two drift apart.
+resolved %>%
+  left_join(price_date %>% select(unit, price_date, date_source), by = "unit") %>%
+  select(unit, folder, ccn, price_date, date_source) %>%
+  write_csv("data/output/mrf-posting-key.csv")
+
 # 4. Hospital x posting-date summary -----------------------------------------
 # Same summary code as the Oria path, so the mrf_ columns line up with the
 # oria_ ones already in the panel. Oria has no version dimension and stays one

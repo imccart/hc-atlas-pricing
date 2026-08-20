@@ -130,15 +130,26 @@ standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
     pay_keys  <- c("code", "fy")
   }
 
-  basket_rates <- rates_detail %>%
+  basket_src <- rates_detail %>%
     filter(code_type == "MS-DRG", rate_category == "negotiated",
            methodology_normalized == "case rate", payer_type == "Commercial",
            !is.na(ccn), code %in% basket_drg, standard_charge > 0,
            !str_detect(toupper(payer), medicaid_ma)) %>%
     left_join(mcare_pay %>% select(all_of(c(pay_keys, "mcare_pay"))), by = pay_keys) %>%
-    filter(standard_charge >= 0.85 * mcare_pay) %>%
+    filter(standard_charge >= 0.85 * mcare_pay)
+
+  basket_rates <- basket_src %>%
     group_by(across(all_of(c(keys, "code")))) %>%
     summarize(rate = median(standard_charge), mcare_pay = first(mcare_pay), .groups = "drop")
+
+  # How many payers the index is a median over. Carried because the index is
+  # only comparable across dates to the extent the payer set is: a hospital that
+  # posts eleven payers and then nine produces a change with no rate having
+  # moved. Roughly half the upper-tail movement between postings is this rather
+  # than repricing, so a comparison over time should condition on it.
+  basket_payers <- basket_src %>%
+    group_by(across(all_of(keys))) %>%
+    summarize(n_basket_payers = n_distinct(payer), .groups = "drop")
 
   if (is.null(basket_ref)) {
     basket_ref <- basket_rates %>%
@@ -157,7 +168,8 @@ standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
               .groups = "drop") %>%
     filter(std_n >= 6) %>%
     mutate(std_price   = round(std_index * basket_dollar),
-           mcare_ratio = round(mcare_ratio, 2))
+           mcare_ratio = round(mcare_ratio, 2)) %>%
+    left_join(basket_payers, by = keys)
 
   vintages <- if (is.null(date_col)) "FY2025" else
     paste0("FY", paste(sort(unique(mcare_pay$fy)), collapse = "/"))
