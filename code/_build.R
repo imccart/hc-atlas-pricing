@@ -25,6 +25,7 @@ source("code/1-hcris.R")
 source("code/2-rand.R")
 source("code/3-oria.R")
 source("code/4-mrf.R")
-source("code/5-panel.R")
+source("code/5-payer.R")
+source("code/6-panel.R")
 
 message("Build complete.")

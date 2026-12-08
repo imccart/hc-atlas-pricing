@@ -107,6 +107,37 @@ message("  Hospitals with the same basket priced in 2 or more years: ",
         mrf_annual %>% filter(!is.na(mrf_std_price)) %>% count(ccn) %>%
           filter(n >= 2) %>% nrow())
 
+# 3b. Payer-side rates ------------------------------------------------------
+# The insurers' own Transparency-in-Coverage files, keyed to our hospitals
+# through the NPI crosswalk by 5-payer.R. One row per hospital per pull month;
+# the pull is quarterly, so a year may hold several and the last one stands,
+# as for the own archive above.
+
+pyr <- read_csv("data/output/payer-hospital-summary.csv", show_col_types = FALSE) %>%
+  mutate(ccn = as.character(ccn), year = year(price_date))
+
+# The payers price every CCN in the crosswalk, and most CCNs are not hospitals
+# (SNFs and home health agencies carry them too). Keep the hospitals this panel
+# already knows, so a 2026 payer row still comes in for a hospital on the spine
+# while a nursing home does not.
+pyr_annual <- pyr %>%
+  filter(ccn %in% panel$ccn) %>%
+  group_by(ccn, year) %>%
+  slice_max(price_date, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(-price_date)
+
+panel <- panel %>%
+  bind_rows(pyr_annual %>%
+              select(ccn, year) %>%
+              anti_join(panel, by = c("ccn", "year"))) %>%
+  left_join(pyr_annual, by = c("ccn", "year"))
+
+message("Payer joined: ", format(sum(!is.na(panel$pyr_median_rate)), big.mark = ","),
+        " rows with insurer-side data (",
+        n_distinct(panel$ccn[!is.na(panel$pyr_median_rate)]), " CCNs, ",
+        sum(!is.na(panel$pyr_mcare_ratio)), " with a basket price)")
+
 # 4. Summary and write -------------------------------------------------------
 
 message("\nFinal panel: ", format(nrow(panel), big.mark = ","), " rows, ",
@@ -121,7 +152,7 @@ message("  With MRF rates:   ", format(sum(!is.na(panel$mrf_median_rate)), big.m
 # 2010-2024, and both MRF sources 2022 on. A count of rows carrying all of them
 # is therefore near zero by construction and says nothing, so report the span of
 # each instead.
-walk(c("hcris_price", "rand_rp_combined", "oria_median_rate", "mrf_median_rate"),
+walk(c("hcris_price", "rand_rp_combined", "oria_median_rate", "mrf_median_rate", "pyr_median_rate"),
      function(v) {
        yr <- panel$year[!is.na(panel[[v]])]
        message("  ", str_pad(v, 18, "right"), format(length(yr), big.mark = ","),
