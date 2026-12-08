@@ -49,7 +49,7 @@ message("HCRIS price computed: ", format(n_price, big.mark = ","), " / ",
 
 # 3. HRR crosswalk -----------------------------------------------------------
 
-zip_hrr <- read_xls("D:/research-data/geography/ZipHsaHrr15.xls") %>%
+zip_hrr <- read_xls("data/input/geography/ZipHsaHrr15.xls") %>%
   mutate(zip5 = str_pad(as.character(as.integer(zipcode15)), 5, pad = "0")) %>%
   select(zip5, hrrnum, hrrcity, hrrstate) %>%
   distinct(zip5, .keep_all = TRUE)

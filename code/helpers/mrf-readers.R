@@ -17,7 +17,7 @@
 ##                files are counted rather than silently dropped.
 
 # Archive location. D02 is read-only from here.
-mrf_archive <- "//ian-desktop-02/d$/scraper-bot/mrf"
+mrf_archive <- "data/input/mrf-archive"
 
 
 # ZIP unwrapping ------------------------------------------------------------

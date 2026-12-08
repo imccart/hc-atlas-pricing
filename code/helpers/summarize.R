@@ -46,7 +46,7 @@ medicaid_ma <- paste0(
 ipps_fiscal_year <- function(d) if_else(month(d) >= 10, year(d) + 1L, year(d))
 
 medicare_basket_pay <- function(fy = 2025) {
-  ipps_dir <- "D:/research-data/payment-rates-ipps"
+  ipps_dir <- "data/input/payment-rates-ipps"
 
   br <- read_csv(file.path(ipps_dir, "base-rates.csv"), show_col_types = FALSE) %>%
     filter(fy == !!fy)
@@ -120,7 +120,7 @@ standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
     # Dates outside the vintages on disk take the nearest one rather than
     # dropping the rows. Only a handful of postings claim a date that early,
     # and an unpriced row would look like a hospital with no rates at all.
-    avail <- read_csv("D:/research-data/payment-rates-ipps/base-rates.csv",
+    avail <- read_csv("data/input/payment-rates-ipps/base-rates.csv",
                       show_col_types = FALSE)$fy
     rates_detail <- rates_detail %>%
       mutate(fy = ipps_fiscal_year(.data[[date_col]]),

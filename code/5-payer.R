@@ -6,9 +6,8 @@
 ## Description:   Brings the insurer side of the price data into the panel. The
 ##                payers publish Transparency-in-Coverage files listing what
 ##                they pay each provider group; `mrf_payer/` in
-##                _data-pull/scraper-bot collects and consolidates them, and
-##                helpers/payer_normalize.py re-stores them as queryable
-##                integer-keyed parquet tables. This script reads those,
+##                _data-pull/scraper-bot collects them and stores them as
+##                queryable integer-keyed parquet tables. This script reads those,
 ##                keeps our target codes for hospitals in the panel, and
 ##                summarizes them the way 3-oria.R and 4-mrf.R summarize the
 ##                hospital-posted files, so pyr_* sits beside oria_* and mrf_*.
@@ -31,13 +30,9 @@
 ##                basket built from its own rates, as oria_* and mrf_* already
 ##                do with respect to each other.
 
-payer_extract <- "D:/temp-research-data/payer-mrf/extract"
-payer_db      <- "D:/temp-research-data/payer-mrf/db"
+payer_db <- "data/input/payer-mrf/db"
 
-# The db is built from the consolidated extract by helpers/payer_normalize.py,
-# run once after each quarterly pull (hours per payer; it skips payers already
-# done). It is not called from here, so a payer the pull brought in but the
-# normalizer has not yet written is reported rather than silently absent.
+# One row per payer-month that scraper-bot's mrf_payer/normalize.py has written.
 payer_months <- tibble(
   file = list.files(payer_db, pattern = "_groups\\.parquet$")
 ) %>%
@@ -45,12 +40,7 @@ payer_months <- tibble(
          payer = str_remove(stem, "_\\d{4}-\\d{2}$"),
          month = str_extract(stem, "\\d{4}-\\d{2}$"))
 
-extracted <- list.files(payer_extract)
-missing   <- setdiff(extracted, payer_months$payer)
 message("Payer-months in db: ", paste(payer_months$stem, collapse = ", "))
-if (length(missing) > 0)
-  message("Extracted but not in db (run helpers/payer_normalize.py): ",
-          paste(missing, collapse = ", "))
 
 # Rates for panel hospitals -------------------------------------------------
 # DuckDB does the join and the collapse; only the per-payer medians come back
