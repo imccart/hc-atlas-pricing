@@ -107,6 +107,26 @@ message("  Hospitals with the same basket priced in 2 or more years: ",
         mrf_annual %>% filter(!is.na(mrf_std_price)) %>% count(ccn) %>%
           filter(n >= 2) %>% nrow())
 
+# 4b. Join DoltHub summary ---------------------------------------------------
+# 2021 and 2022, the years before the own archive starts (6-dolthub.R). 2021
+# carries outpatient codes only, so its dlt_ basket columns are empty.
+
+dlt_annual <- read_csv("data/output/dolthub-hospital-summary.csv", show_col_types = FALSE) %>%
+  mutate(ccn = as.character(ccn), year = year(price_date)) %>%
+  group_by(ccn, year) %>%
+  slice_max(price_date, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+panel <- panel %>%
+  bind_rows(dlt_annual %>%
+              select(ccn, year) %>%
+              anti_join(panel, by = c("ccn", "year"))) %>%
+  left_join(dlt_annual, by = c("ccn", "year"))
+
+message("DoltHub joined: ", format(sum(!is.na(panel$dlt_median_rate)), big.mark = ","),
+        " rows (", n_distinct(panel$ccn[!is.na(panel$dlt_median_rate)]), " hospitals, ",
+        sum(!is.na(panel$dlt_mcare_ratio)), " with a basket price)")
+
 # 3b. Payer-side rates ------------------------------------------------------
 # The insurers' own Transparency-in-Coverage files, keyed to our hospitals
 # through the NPI crosswalk by 5-payer.R. One row per hospital per pull month;
@@ -152,7 +172,8 @@ message("  With MRF rates:   ", format(sum(!is.na(panel$mrf_median_rate)), big.m
 # 2010-2024, and both MRF sources 2022 on. A count of rows carrying all of them
 # is therefore near zero by construction and says nothing, so report the span of
 # each instead.
-walk(c("hcris_price", "rand_rp_combined", "oria_median_rate", "mrf_median_rate", "pyr_median_rate"),
+walk(c("hcris_price", "rand_rp_combined", "dlt_median_rate", "oria_median_rate",
+       "mrf_median_rate", "pyr_median_rate"),
      function(v) {
        yr <- panel$year[!is.na(panel[[v]])]
        message("  ", str_pad(v, 18, "right"), format(length(yr), big.mark = ","),
