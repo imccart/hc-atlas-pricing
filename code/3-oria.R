@@ -61,19 +61,24 @@ if (!file.exists("data/output/oria-rates-drg.csv") ||
   message("Extracting rates across ", length(states), " states...")
 
   query_state <- function(state, code_filter) {
-    path <- paste0("data/input/oria/parquet/standard_charge_details/hospital_state=",
-                   state, "/*.parquet") %>%
-      gsub("\\\\", "/", .)
-    sql <- paste0(
+    dir <- paste0("data/input/oria/parquet/standard_charge_details/hospital_state=", state)
+    sql_for <- function(path) paste0(
       "SELECT hospital_id, description, ms_drg, cpt, hcpcs, ",
       "payer_name, plan_name, methodology_normalized, payer_type, ",
       "standard_charge_dollar, gross_charge, discounted_cash, minimum, maximum, ",
       "setting, billing_class ",
       "FROM read_parquet('", path, "') WHERE ", code_filter
     )
-    tryCatch(dbGetQuery(con, sql), error = function(e) {
-      message("  ERROR in ", state, ": ", conditionMessage(e))
-      NULL
+    # One file per hospital. If the state read fails, read the files one at a
+    # time so an unreadable file costs that hospital rather than the state.
+    tryCatch(dbGetQuery(con, sql_for(paste0(dir, "/*.parquet"))), error = function(e) {
+      message("  ", state, " failed as a whole; reading its files one at a time")
+      map_dfr(list.files(dir, pattern = "\\.parquet$", full.names = TRUE), function(f) {
+        tryCatch(dbGetQuery(con, sql_for(f)), error = function(e) {
+          message("    unreadable: ", f)
+          NULL
+        })
+      })
     })
   }
 
