@@ -23,19 +23,25 @@ basket_drg <- c("291", "871", "292", "470", "330", "329", "743", "473")
 
 # Medicaid / Medicare-Advantage payers the MRF mistags as Commercial. These post
 # Medicaid-level rates (15-42% of Medicare) and have to come out by name.
+# TRICARE and VA Community Care come out too, since both pay on Medicare's DRG
+# rates by statute or contract. A bare "VA" is not matched, as it would also
+# catch Virginia plan names. The
+# name is matched against payer and plan together, since many files name the
+# insurer as payer and put the program in the plan ("AETNA" / "MEDICARE
+# ADVANTAGE"), and those MA rates sit near Medicare and clear the 85% floor.
 
 medicaid_ma <- paste0(
   "MEDICAID|MEDI-CAL|MEDICAL ASSISTANCE|TITLE XIX|BETTER HEALTH|COMMUNITY PLAN|",
   "AMERIGROUP|WELLCARE|MOLINA|CARESOURCE|MERIDIAN HEALTH|PEACH STATE|SUNSHINE HEALTH|",
-  "SUPERIOR HEALTHPLAN|AMERIHEALTH CARITAS|HEALTHY BLUE|MEDICARE|\\bMAPD\\b|D-?SNP|DUAL ELIG")
+  "SUPERIOR HEALTHPLAN|AMERIHEALTH CARITAS|HEALTHY BLUE|MEDICARE|\\bMAPD\\b|D-?SNP|DUAL ELIG|",
+  "TRICARE|HUMANA MILITARY|TRIWEST|VETERAN|ALL PRODUCTS VA|CHAMPVA|VACCN")
 
 
 # Medicare payment per basket DRG -------------------------------------------
 # IPPS final rule for one fiscal year, in research-data. Payment per
 # relative-weight unit = operating standardized amount (labor + nonlabor at wage
 # index 1.0) + national capital federal rate; payment for a DRG = that x the DRG
-# relative weight — a case-mix- and geography-neutral denominator. Absolute
-# path: the data/input symlink needs admin on this box.
+# relative weight — a case-mix- and geography-neutral denominator.
 #
 # FY2021 through FY2026 are on disk. The commercial rates being compared span
 # several years, so the denominator follows the year the prices were posted
@@ -130,11 +136,17 @@ standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
     pay_keys  <- c("code", "fy")
   }
 
+  # The payer-side tables have no plan column; their rates are already per payer.
+  payer_plan <- if ("plan" %in% names(rates_detail))
+    paste(rates_detail$payer, coalesce(rates_detail$plan, "")) else rates_detail$payer
+
   basket_src <- rates_detail %>%
+    mutate(payer_plan = toupper(payer_plan)) %>%
     filter(code_type == "MS-DRG", rate_category == "negotiated",
            methodology_normalized == "case rate", payer_type == "Commercial",
            !is.na(ccn), code %in% basket_drg, standard_charge > 0,
-           !str_detect(toupper(payer), medicaid_ma)) %>%
+           !str_detect(payer_plan, medicaid_ma)) %>%
+    select(-payer_plan) %>%
     left_join(mcare_pay %>% select(all_of(c(pay_keys, "mcare_pay"))), by = pay_keys) %>%
     filter(standard_charge >= 0.85 * mcare_pay)
 
