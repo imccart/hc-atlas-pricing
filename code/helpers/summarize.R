@@ -21,6 +21,16 @@
 
 basket_drg <- c("291", "871", "292", "470", "330", "329", "743", "473")
 
+# The outpatient basket is every target code OPPS pays on its own APC in all of
+# 2021-2026: the five ED visit levels, four imaging studies, echocardiography,
+# knee replacement and arthroscopy, EGD, and left heart catheterization. Office
+# visits (paid as G0463), labs (lab fee schedule), and the ECG (packaged) have
+# no OPPS rate of their own to divide by.
+
+basket_opps <- c("99281", "99282", "99283", "99284", "99285",
+                 "70553", "74177", "71046", "72148", "93306",
+                 "27447", "29881", "43239", "93452")
+
 # Medicaid / Medicare-Advantage payers the MRF mistags as Commercial. These post
 # Medicaid-level rates (15-42% of Medicare) and have to come out by name.
 # TRICARE and VA Community Care come out too, since both pay on Medicare's DRG
@@ -99,6 +109,41 @@ medicare_basket_pay <- function(fy = 2025) {
 }
 
 
+# Medicare payment per outpatient basket code -------------------------------
+# OPPS Addendum B for one calendar year: the national unadjusted payment rate
+# per HCPCS code, which is already at wage index 1.0, the outpatient analogue of
+# the IPPS denominator above. Read straight from the January release zip. The
+# layout changes over the years (tab-delimited text through 2022, CSV after,
+# and a different number of title rows each year), so the header row is found
+# by its "HCPCS Code" label.
+
+opps_basket_pay <- function(cy) {
+  zips <- list.files("data/input/payment-rates-apc", full.names = TRUE,
+                     pattern = paste0(cy, ".*\\.zip$"))
+  zips <- zips[str_detect(toupper(basename(zips)), "ADDENDUM[ _-]?B")]
+  if (length(zips) == 0) stop("no OPPS Addendum B zip for CY", cy)
+
+  members <- unzip(zips[1], list = TRUE)$Name
+  member <- members[str_detect(members, "\\.(csv|txt)$")][1]
+  lines <- read_lines(unz(zips[1], member), locale = locale(encoding = "latin1"))
+  # The title row also says "by HCPCS Code", so the match is anchored to the
+  # start of the row.
+  hdr <- which(str_detect(lines, "^[\t,\"]*HCPCS Code"))[1]
+  if (is.na(hdr)) stop("no header row in ", member)
+  delim <- if (str_ends(member, "txt")) "\t" else ","
+
+  b <- read_delim(I(paste(lines[hdr:length(lines)], collapse = "\n")), delim = delim,
+                  col_types = cols(.default = col_character()), show_col_types = FALSE,
+                  name_repair = "unique_quiet")
+  names(b) <- str_squish(names(b))
+
+  b %>%
+    transmute(code = str_trim(`HCPCS Code`),
+              mcare_pay = parse_number(`Payment Rate`)) %>%
+    filter(code %in% basket_opps, !is.na(mcare_pay))
+}
+
+
 # Standardized basket per hospital ------------------------------------------
 # Restrict to the like-for-like commercial set. Three filters, in order:
 #  (1) methodology_normalized == "case rate" — drop per-diem / percent-of-charge
@@ -116,13 +161,31 @@ medicare_basket_pay <- function(fy = 2025) {
 # when `keys` carries one. Recomputing it within each period would renormalize
 # the index each time and define away exactly the price growth the panel is for.
 
+# `side` picks the basket. "ip" is the eight DRGs over the IPPS payment for the
+# fiscal year posted; "op" is the fourteen outpatient codes over the OPPS
+# payment for the calendar year posted (OPPS runs on calendar years). The
+# outpatient index needs seven of its fourteen codes, the same half-plus share
+# as six of eight.
+
 standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
-                                date_col = NULL) {
-  if (is.null(date_col)) {
+                                date_col = NULL, side = "ip") {
+  # Hospitals price outpatient codes mostly on a fee schedule, a dollar amount
+  # per code like an OPPS rate; an outpatient "case rate" is usually a bundled
+  # episode (an ED case rate runs about four times the OPPS visit payment). So
+  # the outpatient side keeps fee-schedule rows as well.
+  if (side == "ip") {
+    codes <- basket_drg; ctype <- "MS-DRG"; min_n <- 6
+    meth <- "case rate"
+  } else {
+    codes <- basket_opps; ctype <- "CPT/HCPCS"; min_n <- 7
+    meth <- c("case rate", "fee schedule")
+  }
+
+  if (is.null(date_col) && side == "ip") {
     # A source with no date gets one vintage, which is the Oria path.
     mcare_pay <- medicare_basket_pay()
     pay_keys  <- "code"
-  } else {
+  } else if (side == "ip") {
     # Dates outside the vintages on disk take the nearest one rather than
     # dropping the rows. Only a handful of postings claim a date that early,
     # and an unpriced row would look like a hospital with no rates at all.
@@ -134,6 +197,15 @@ standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
     mcare_pay <- map_dfr(sort(unique(rates_detail$fy)),
                          ~ medicare_basket_pay(.x) %>% mutate(fy = .x))
     pay_keys  <- c("code", "fy")
+  } else {
+    # Addendum B is on disk for 2021-2026; dates outside take the nearest year,
+    # as on the inpatient side.
+    rates_detail <- rates_detail %>%
+      mutate(fy = if (is.null(date_col)) 2026L else year(.data[[date_col]]),
+             fy = pmin(pmax(fy, 2021L), 2026L))
+    mcare_pay <- map_dfr(sort(unique(rates_detail$fy)),
+                         ~ opps_basket_pay(.x) %>% mutate(fy = .x))
+    pay_keys  <- c("code", "fy")
   }
 
   # The payer-side tables have no plan column; their rates are already per payer.
@@ -142,9 +214,9 @@ standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
 
   basket_src <- rates_detail %>%
     mutate(payer_plan = toupper(payer_plan)) %>%
-    filter(code_type == "MS-DRG", rate_category == "negotiated",
-           methodology_normalized == "case rate", payer_type == "Commercial",
-           !is.na(ccn), code %in% basket_drg, standard_charge > 0,
+    filter(code_type == ctype, rate_category == "negotiated",
+           methodology_normalized %in% meth, payer_type == "Commercial",
+           !is.na(ccn), code %in% codes, standard_charge > 0,
            !str_detect(payer_plan, medicaid_ma)) %>%
     select(-payer_plan) %>%
     left_join(mcare_pay %>% select(all_of(c(pay_keys, "mcare_pay"))), by = pay_keys) %>%
@@ -178,17 +250,18 @@ standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
               std_index   = mean(rel),
               mcare_ratio = mean(mratio),
               .groups = "drop") %>%
-    filter(std_n >= 6) %>%
+    filter(std_n >= min_n) %>%
     mutate(std_price   = round(std_index * basket_dollar),
            mcare_ratio = round(mcare_ratio, 2)) %>%
     left_join(basket_payers, by = keys)
 
-  vintages <- if (is.null(date_col)) "FY2025" else
-    paste0("FY", paste(sort(unique(mcare_pay$fy)), collapse = "/"))
+  vintages <- if (is.null(date_col) && side == "ip") "FY2025" else
+    paste0(if (side == "ip") "FY" else "CY", paste(sort(unique(mcare_pay$fy)), collapse = "/"))
 
-  message("Standardized basket: ", nrow(basket), " ",
-          paste(keys, collapse = " x "), " groups (>=6 of 8 DRGs); reference basket $",
-          round(basket_dollar), "; Medicare denominator ", vintages)
+  message("Standardized ", side, " basket: ", nrow(basket), " ",
+          paste(keys, collapse = " x "), " groups (>=", min_n, " of ", length(codes),
+          " codes); reference basket $", round(basket_dollar),
+          "; Medicare denominator ", vintages)
 
   basket
 }
@@ -235,7 +308,12 @@ summarize_hospital_rates <- function(rates_detail, prefix, basket_ref = NULL,
                   n_op = n(), .groups = "drop"),
       by = keys
     ) %>%
-    left_join(standardized_basket(rates_detail, basket_ref, keys, date_col), by = keys)
+    left_join(standardized_basket(rates_detail, basket_ref, keys, date_col), by = keys) %>%
+    # The outpatient basket takes the same column names with an op_ prefix, so
+    # mcare_ratio is inpatient and op_mcare_ratio outpatient.
+    left_join(standardized_basket(rates_detail, NULL, keys, date_col, side = "op") %>%
+                rename_with(~ paste0("op_", .x), -all_of(keys)),
+              by = keys)
 
   summary %>%
     rename_with(~ paste0(prefix, "_", .x), -all_of(keys))
