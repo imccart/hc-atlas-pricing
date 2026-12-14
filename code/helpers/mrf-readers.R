@@ -16,8 +16,11 @@
 ##                Anything else is returned empty with a reason, so unsupported
 ##                files are counted rather than silently dropped.
 
-# Archive location. D02 is read-only from here.
+# Archive locations. D02 is read-only from here. The Wayback Machine's 2023-2024
+# captures of the same hospital files sit in the same <folder>/<date>_<sha8>
+# layout and are parsed as part of the same archive.
 mrf_archive <- "data/input/mrf-archive"
+mrf_wayback <- "data/input/mrf-wayback"
 
 
 # ZIP unwrapping ------------------------------------------------------------

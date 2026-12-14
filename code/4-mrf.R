@@ -43,7 +43,21 @@ if (!file.exists("data/output/mrf-file-inventory.csv")) {
 # reader turns that name into a missing value, which silently collapses the
 # whole bucket to a single row.
 inv <- read_csv("data/output/mrf-file-inventory.csv", show_col_types = FALSE,
-                na = character())
+                na = character()) %>%
+  mutate(root = mrf_archive)
+
+# The Wayback captures are local and fixed, so they are listed on every run
+# rather than cached. A capture with the same content hash as one of ours is the
+# same posting, and the earliest-capture rule below dates it to the Wayback copy.
+wb <- tibble(rel = list.files(mrf_wayback, recursive = TRUE, full.names = FALSE)) %>%
+  separate(rel, into = c("folder", "fname"), sep = "/", extra = "merge") %>%
+  mutate(file_date = as.Date(str_extract(fname, "^\\d{4}-\\d{2}-\\d{2}")),
+         sha8      = str_extract(fname, "(?<=_)[0-9a-f]{8}"),
+         ext       = str_replace(str_extract(fname, "(?<=_[0-9a-f]{8}\\.).+$"), "\\.gz$", ""),
+         root      = mrf_wayback) %>%
+  filter(!is.na(sha8))
+
+inv <- bind_rows(inv, wb)
 
 # Parse every folder, not just the ones already named after a CCN. About a
 # quarter carry Oria's internal ids (oria_<n>) and one bucket named NA holds
@@ -71,7 +85,7 @@ targets <- inv %>%
   ungroup() %>%
   transmute(unit, folder, fname, file_date, sha8,
             ccn = if_else(str_detect(folder, "^[0-9]{5}[0-9A-Z]$"), folder, NA_character_),
-            path = file.path(mrf_archive, folder, fname))
+            path = file.path(root, folder, fname))
 
 # Units already in the parse status have been read, so keying the guard on that
 # file means a grown archive picks up where the last run stopped. A unit marked
