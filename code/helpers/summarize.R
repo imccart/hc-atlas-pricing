@@ -44,7 +44,11 @@ medicaid_ma <- paste0(
   "MEDICAID|MEDI-CAL|MEDICAL ASSISTANCE|TITLE XIX|BETTER HEALTH|COMMUNITY PLAN|",
   "AMERIGROUP|WELLCARE|MOLINA|CARESOURCE|MERIDIAN HEALTH|PEACH STATE|SUNSHINE HEALTH|",
   "SUPERIOR HEALTHPLAN|AMERIHEALTH CARITAS|HEALTHY BLUE|MEDICARE|\\bMAPD\\b|D-?SNP|DUAL ELIG|",
-  "TRICARE|HUMANA MILITARY|TRIWEST|VETERAN|ALL PRODUCTS VA|CHAMPVA|VACCN")
+  "TRICARE|HUMANA MILITARY|TRIWEST|VETERAN|ALL PRODUCTS VA|CHAMPVA|VACCN|",
+  # Abbreviations hospitals use for the same programs. A bare MA or MM is not
+  # matched (Massachusetts plans, plan-field noise); only with a plan type after it.
+  "\\bMCR\\b|\\bMCD\\b|MMCR|MCAID|MCARE|SENIOR|HOSPICE|\\bSNP\\b|",
+  "\\bMA\\s*(HMO|PPO|PFFS|-\\s*ALL)|\\bMM\\s*-\\s*ALL PLANS")
 
 
 # Medicare payment per basket DRG -------------------------------------------
