@@ -50,6 +50,18 @@ medicaid_ma <- paste0(
   "\\bMCR\\b|\\bMCD\\b|MMCR|MCAID|MCARE|SENIOR|HOSPICE|\\bSNP\\b|",
   "\\bMA\\s*(HMO|PPO|PFFS|-\\s*ALL)|\\bMM\\s*-\\s*ALL PLANS")
 
+# The Medicare Advantage rows, for a basket of their own. A hospital does not
+# negotiate with traditional Medicare, so a Medicare rate posted under a
+# carrier's name is an MA contract; a row named only "Medicare" is the FFS
+# schedule and is left out, as are Medicaid, TRICARE and VA.
+ma_pattern <- paste0(
+  "MEDICARE|\\bMCR\\b|MCARE|MMCR|\\bMAPD\\b|MA-?PD|D-?SNP|\\bSNP\\b|DUAL ELIG|SENIOR|",
+  "\\bMA\\s*(HMO|PPO|PFFS|-\\s*ALL)")
+ma_not <- paste0(
+  "MEDICAID|MEDI-CAL|MEDICAL ASSISTANCE|TITLE XIX|\\bMCD\\b|MCAID|\\bMM\\s*-\\s*ALL PLANS|",
+  "TRICARE|HUMANA MILITARY|TRIWEST|VETERAN|ALL PRODUCTS VA|CHAMPVA|VACCN|HOSPICE|",
+  "^\\s*(TRADITIONAL |ORIGINAL |STRAIGHT )?MEDICARE( FFS| PART [AB]| FEE.FOR.SERVICE)?\\s*$")
+
 
 # Medicare payment per basket DRG -------------------------------------------
 # IPPS final rule for one fiscal year, in research-data. Payment per
@@ -170,9 +182,16 @@ opps_basket_pay <- function(cy) {
 # payment for the calendar year posted (OPPS runs on calendar years). The
 # outpatient index needs seven of its fourteen codes, the same half-plus share
 # as six of eight.
+#
+# `program` picks the payers. "commercial" is the set described above. "ma" is
+# the Medicare Advantage rows (ma_pattern), the same basket and denominator, so
+# the two ratios are directly comparable within a hospital. MA contracts are
+# priced at or near Medicare, so the floor is 50% rather than 85%: it still
+# removes Medicaid rates filed under an MA-looking name while keeping an MA
+# rate a little under the IPPS payment.
 
 standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
-                                date_col = NULL, side = "ip") {
+                                date_col = NULL, side = "ip", program = "commercial") {
   # Hospitals price outpatient codes mostly on a fee schedule, a dollar amount
   # per code like an OPPS rate; an outpatient "case rate" is usually a bundled
   # episode (an ED case rate runs about four times the OPPS visit payment). So
@@ -219,12 +238,25 @@ standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
   basket_src <- rates_detail %>%
     mutate(payer_plan = toupper(payer_plan)) %>%
     filter(code_type == ctype, rate_category == "negotiated",
-           methodology_normalized %in% meth, payer_type == "Commercial",
-           !is.na(ccn), code %in% codes, standard_charge > 0,
-           !str_detect(payer_plan, medicaid_ma)) %>%
+           methodology_normalized %in% meth,
+           !is.na(ccn), code %in% codes, standard_charge > 0)
+
+  if (program == "commercial") {
+    basket_src <- basket_src %>%
+      filter(payer_type == "Commercial", !str_detect(payer_plan, medicaid_ma))
+    floor <- 0.85
+  } else {
+    basket_src <- basket_src %>%
+      filter(str_detect(payer_plan, ma_pattern) | payer_type == "Medicare",
+             !str_detect(payer_plan, ma_not),
+             !str_detect(toupper(coalesce(payer, "")), ma_not))
+    floor <- 0.50
+  }
+
+  basket_src <- basket_src %>%
     select(-payer_plan) %>%
     left_join(mcare_pay %>% select(all_of(c(pay_keys, "mcare_pay"))), by = pay_keys) %>%
-    filter(standard_charge >= 0.85 * mcare_pay)
+    filter(standard_charge >= floor * mcare_pay)
 
   basket_rates <- basket_src %>%
     group_by(across(all_of(c(keys, "code")))) %>%
@@ -262,7 +294,7 @@ standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
   vintages <- if (is.null(date_col) && side == "ip") "FY2025" else
     paste0(if (side == "ip") "FY" else "CY", paste(sort(unique(mcare_pay$fy)), collapse = "/"))
 
-  message("Standardized ", side, " basket: ", nrow(basket), " ",
+  message("Standardized ", program, " ", side, " basket: ", nrow(basket), " ",
           paste(keys, collapse = " x "), " groups (>=", min_n, " of ", length(codes),
           " codes); reference basket $", round(basket_dollar),
           "; Medicare denominator ", vintages)
@@ -317,6 +349,15 @@ summarize_hospital_rates <- function(rates_detail, prefix, basket_ref = NULL,
     # mcare_ratio is inpatient and op_mcare_ratio outpatient.
     left_join(standardized_basket(rates_detail, NULL, keys, date_col, side = "op") %>%
                 rename_with(~ paste0("op_", .x), -all_of(keys)),
+              by = keys) %>%
+    # Medicare Advantage baskets under ma_ and ma_op_, on the same codes and
+    # denominators as the commercial ones. Empty for the payer side, whose
+    # Transparency-in-Coverage files carry commercial contracts only.
+    left_join(standardized_basket(rates_detail, NULL, keys, date_col, program = "ma") %>%
+                rename_with(~ paste0("ma_", .x), -all_of(keys)),
+              by = keys) %>%
+    left_join(standardized_basket(rates_detail, NULL, keys, date_col, side = "op", program = "ma") %>%
+                rename_with(~ paste0("ma_op_", .x), -all_of(keys)),
               by = keys)
 
   summary %>%
