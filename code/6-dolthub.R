@@ -131,6 +131,47 @@ rates_detail <- raw %>%
          rate_category, standard_charge, payer, plan, payer_category,
          methodology_normalized, payer_type)
 
+# 3b. transparency-in-pricing, 2022-2023 ------------------------------------
+# DoltHub's later hospital database, keyed on CCN and dated by the hospital's
+# own last update. Exported from the clone to our target codes only, since the
+# full rate table is 794M rows. It records a contracting method where the file
+# gave one; a negotiated dollar rate without one is taken as a case rate, as
+# for the earlier vintages. Professional-fee rows are a physician's charge, not
+# the hospital's, and come out.
+
+con <- dbConnect(duckdb())
+tip <- dbGetQuery(con, "
+  SELECT ccn, CAST(last_updated AS DATE) AS price_date,
+         COALESCE(ms_drg, hcpcs_cpt) AS code,
+         CASE WHEN ms_drg IS NOT NULL THEN 'MS-DRG' ELSE 'CPT/HCPCS' END AS code_type,
+         setting, rate_category, payer_name AS payer, plan_name AS plan,
+         standard_charge, contracting_method
+  FROM read_parquet('data/input/dolthub/tip-rates-target.parquet')
+  WHERE standard_charge > 0 AND last_updated IS NOT NULL
+    AND COALESCE(billing_class, '') <> 'professional'")
+dbDisconnect(con, shutdown = TRUE)
+
+tip <- tip %>%
+  mutate(vintage = "tip",
+         date_source = "posted",
+         setting = str_to_title(setting),
+         payer = if_else(rate_category == "negotiated", payer, NA_character_),
+         payer_category = if_else(rate_category == "negotiated", classify_payer(payer),
+                                  NA_character_),
+         payer_type = case_when(
+           rate_category != "negotiated"                   ~ NA_character_,
+           str_detect(toupper(coalesce(payer, "")), wc)    ~ "Other",
+           TRUE                                            ~ mrf_payer_type(payer_category)),
+         methodology_normalized = case_when(
+           is.na(contracting_method) ~ "case rate",
+           contracting_method == "percent of total billed charge" ~ "percent of charges",
+           TRUE ~ contracting_method)) %>%
+  left_join(target_codes %>% select(code, code_type, label),
+            by = c("code", "code_type"), relationship = "many-to-one") %>%
+  select(all_of(names(rates_detail)))
+
+rates_detail <- bind_rows(rates_detail, tip)
+
 # 4. Copied chargemaster rates ----------------------------------------------
 # A hospital that lists three or more payers for a code at one identical price
 # posted its charge, not negotiated rates. Those negotiated rows come out.
