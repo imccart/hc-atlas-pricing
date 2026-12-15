@@ -267,21 +267,27 @@ standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
              !str_detect(toupper(coalesce(payer, "")), ma_not))
     floor <- 0.50
   } else {
-    # Some files, concentrated in NC, IA, NY and PA, give every plan one figure
-    # and label the Medicaid rows with it too, so the "Medicaid" rate equals
-    # the hospital's commercial rate for the code. That is not a Medicaid price;
-    # a row within 2% of the commercial median for the same group and code is
-    # dropped.
-    comm_med <- basket_src %>%
+    # Some files, concentrated in NC, IA, NY and PA, carry a Medicaid plan at
+    # the same figure as one of the hospital's commercial contracts for the
+    # code. That is a commercial rate under a Medicaid label, not a Medicaid
+    # price, so a row within 1% of any commercial rate for the same group and
+    # code is dropped. (Dropping everything at or above the lowest commercial
+    # rate instead removes two fifths of hospitals and lowers the median.)
+    comm_rates <- basket_src %>%
       filter(payer_type == "Commercial", !str_detect(payer_plan, medicaid_ma)) %>%
-      group_by(across(all_of(c(keys, "code")))) %>%
-      summarize(comm_med = median(standard_charge), .groups = "drop")
+      distinct(across(all_of(c(keys, "code"))), comm_rate = standard_charge)
     basket_src <- basket_src %>%
       filter(str_detect(payer_plan, mcd_pattern) | payer_type == "Medicaid",
              !str_detect(payer_plan, mcd_not)) %>%
-      left_join(comm_med, by = c(keys, "code")) %>%
-      filter(is.na(comm_med) | abs(standard_charge - comm_med) / comm_med > 0.02) %>%
-      select(-comm_med)
+      mutate(.row = row_number())
+    matched <- basket_src %>%
+      select(.row, all_of(c(keys, "code")), standard_charge) %>%
+      inner_join(comm_rates, by = c(keys, "code"), relationship = "many-to-many") %>%
+      filter(abs(standard_charge - comm_rate) / standard_charge < 0.01) %>%
+      distinct(.row)
+    basket_src <- basket_src %>%
+      anti_join(matched, by = ".row") %>%
+      select(-.row)
     floor <- 0.10
   }
 
