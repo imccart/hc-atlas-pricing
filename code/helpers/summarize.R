@@ -62,6 +62,19 @@ ma_not <- paste0(
   "TRICARE|HUMANA MILITARY|TRIWEST|VETERAN|ALL PRODUCTS VA|CHAMPVA|VACCN|HOSPICE|",
   "^\\s*(TRADITIONAL |ORIGINAL |STRAIGHT )?MEDICARE( FFS| PART [AB]| FEE.FOR.SERVICE)?\\s*$")
 
+# The Medicaid rows, managed-care plans and the state schedule alike, since
+# states commonly tie MCO payment to the FFS schedule and a hospital's file
+# rarely says which it posted. Dual-eligible plans are MA contracts and stay out.
+# Program words only: the Medicaid-focused carriers (CareSource, AmeriHealth
+# Caritas, Meridian) also sell exchange plans, so a carrier name selects both.
+mcd_pattern <- paste0(
+  "MEDICAID|MEDI-CAL|MEDICAL ASSISTANCE|TITLE XIX|\\bMCD\\b|MCAID|\\bCHIP\\b|",
+  "\\bMM\\s*-\\s*ALL PLANS")
+mcd_not <- paste0(
+  "D-?SNP|DUAL ELIG|MEDICARE|\\bMCR\\b|MCARE|\\bMAPD\\b|MMCR|",
+  "TRICARE|HUMANA MILITARY|TRIWEST|VETERAN|CHAMPVA|VACCN|",
+  "\\bQHP\\b|QUALIFIED HEALTH|EXCHANGE|MARKETPLACE")
+
 
 # Medicare payment per basket DRG -------------------------------------------
 # IPPS final rule for one fiscal year, in research-data. Payment per
@@ -188,7 +201,9 @@ opps_basket_pay <- function(cy) {
 # the two ratios are directly comparable within a hospital. MA contracts are
 # priced at or near Medicare, so the floor is 50% rather than 85%: it still
 # removes Medicaid rates filed under an MA-looking name while keeping an MA
-# rate a little under the IPPS payment.
+# rate a little under the IPPS payment. "medicaid" is the Medicaid rows
+# (mcd_pattern), which run well below Medicare, so the floor there is 10%,
+# enough to drop a zero or a mis-keyed cent value and nothing else.
 
 standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
                                 date_col = NULL, side = "ip", program = "commercial") {
@@ -245,12 +260,17 @@ standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
     basket_src <- basket_src %>%
       filter(payer_type == "Commercial", !str_detect(payer_plan, medicaid_ma))
     floor <- 0.85
-  } else {
+  } else if (program == "ma") {
     basket_src <- basket_src %>%
       filter(str_detect(payer_plan, ma_pattern) | payer_type == "Medicare",
              !str_detect(payer_plan, ma_not),
              !str_detect(toupper(coalesce(payer, "")), ma_not))
     floor <- 0.50
+  } else {
+    basket_src <- basket_src %>%
+      filter(str_detect(payer_plan, mcd_pattern) | payer_type == "Medicaid",
+             !str_detect(payer_plan, mcd_not))
+    floor <- 0.10
   }
 
   basket_src <- basket_src %>%
@@ -358,6 +378,12 @@ summarize_hospital_rates <- function(rates_detail, prefix, basket_ref = NULL,
               by = keys) %>%
     left_join(standardized_basket(rates_detail, NULL, keys, date_col, side = "op", program = "ma") %>%
                 rename_with(~ paste0("ma_op_", .x), -all_of(keys)),
+              by = keys) %>%
+    left_join(standardized_basket(rates_detail, NULL, keys, date_col, program = "medicaid") %>%
+                rename_with(~ paste0("mcd_", .x), -all_of(keys)),
+              by = keys) %>%
+    left_join(standardized_basket(rates_detail, NULL, keys, date_col, side = "op", program = "medicaid") %>%
+                rename_with(~ paste0("mcd_op_", .x), -all_of(keys)),
               by = keys)
 
   summary %>%
