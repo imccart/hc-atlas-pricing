@@ -267,9 +267,21 @@ standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
              !str_detect(toupper(coalesce(payer, "")), ma_not))
     floor <- 0.50
   } else {
+    # Some files, concentrated in NC, IA, NY and PA, give every plan one figure
+    # and label the Medicaid rows with it too, so the "Medicaid" rate equals
+    # the hospital's commercial rate for the code. That is not a Medicaid price;
+    # a row within 2% of the commercial median for the same group and code is
+    # dropped.
+    comm_med <- basket_src %>%
+      filter(payer_type == "Commercial", !str_detect(payer_plan, medicaid_ma)) %>%
+      group_by(across(all_of(c(keys, "code")))) %>%
+      summarize(comm_med = median(standard_charge), .groups = "drop")
     basket_src <- basket_src %>%
       filter(str_detect(payer_plan, mcd_pattern) | payer_type == "Medicaid",
-             !str_detect(payer_plan, mcd_not))
+             !str_detect(payer_plan, mcd_not)) %>%
+      left_join(comm_med, by = c(keys, "code")) %>%
+      filter(is.na(comm_med) | abs(standard_charge - comm_med) / comm_med > 0.02) %>%
+      select(-comm_med)
     floor <- 0.10
   }
 
