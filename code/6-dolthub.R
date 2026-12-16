@@ -205,3 +205,48 @@ write_csv(dolthub_summary, "data/output/dolthub-hospital-summary.csv")
 message("Wrote data/output/dolthub-hospital-summary.csv: ",
         nrow(dolthub_summary), " hospital-dates, ",
         sum(!is.na(dolthub_summary$dlt_mcare_ratio)), " with a basket price")
+
+# 6. Payer-side snapshot, early 2023 -----------------------------------------
+# DoltHub's `hospital-prices-allpayers`: insurer Transparency-in-Coverage files
+# dated February-March 2023, 54 payers, exported to our target codes. It holds
+# DRG 470 and 473 for most payers and the full basket only for Humana, and six
+# of the fourteen outpatient codes, so it is kept at the code level in the
+# schema of payer-hospital-rates.csv rather than summarized into baskets. One
+# median per payer per code per hospital, as 5-payer.R does. Rates are keyed to
+# a TIN, an NPI or an EIN; an EIN that hc-atlas maps to more than one CCN is a
+# system filing and is left unassigned. Professional-fee rows are a physician's
+# charge under the hospital's TIN and are dropped.
+
+ap <- read_csv("data/input/dolthub/allpayers-rates-target.csv",
+               col_types = cols(negotiated_rate = col_double(), .default = col_character())) %>%
+  filter(billing_class == "institutional", negotiated_rate > 0)
+
+xw_npi <- xw %>% select(npi, ccn_npi = ccn)
+xw_ein <- read_csv("../hc-atlas/data/output/npi-ccn-crosswalk-enriched.csv",
+                   col_types = cols(.default = col_character()), na = c("", "NA")) %>%
+  filter(!is.na(ein), !is.na(ccn)) %>%
+  distinct(ein, ccn) %>%
+  group_by(ein) %>%
+  filter(n() == 1) %>%
+  ungroup() %>%
+  rename(ccn_ein = ccn)
+
+payer_2023 <- ap %>%
+  left_join(xw_npi, by = c("tin_value" = "npi"), relationship = "many-to-one") %>%
+  left_join(xw_ein, by = c("tin_value" = "ein"), relationship = "many-to-one") %>%
+  mutate(ccn = if_else(tin_type == "npi", ccn_npi, ccn_ein)) %>%
+  filter(!is.na(ccn)) %>%
+  mutate(code_type = if_else(billing_code_type == "MS-DRG", "MS-DRG", "CPT/HCPCS"),
+         methodology_normalized = if_else(negotiated_type == "fee schedule",
+                                          "fee schedule", "case rate")) %>%
+  group_by(ccn, payer, code = billing_code, code_type, methodology_normalized) %>%
+  summarize(standard_charge = median(negotiated_rate), n_group_rates = n(), .groups = "drop") %>%
+  mutate(rate_category = "negotiated",
+         payer_type = "Commercial",
+         payer_category = classify_payer(payer),
+         price_date = as.Date("2023-03-01"))
+
+write_csv(payer_2023, "data/output/dolthub-payer-rates.csv")
+message("Wrote data/output/dolthub-payer-rates.csv: ",
+        format(nrow(payer_2023), big.mark = ","), " ccn x payer x code rates, ",
+        n_distinct(payer_2023$ccn), " hospitals, ", n_distinct(payer_2023$payer), " payers")
