@@ -28,5 +28,6 @@ source("code/4-mrf.R")
 source("code/5-payer.R")
 source("code/6-dolthub.R")
 source("code/7-panel.R")
+source("code/8-code-panel.R")
 
 message("Build complete.")

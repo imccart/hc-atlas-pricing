@@ -75,6 +75,42 @@ mcd_not <- paste0(
   "TRICARE|HUMANA MILITARY|TRIWEST|VETERAN|CHAMPVA|VACCN|",
   "\\bQHP\\b|QUALIFIED HEALTH|EXCHANGE|MARKETPLACE")
 
+# Which program a negotiated row belongs to, from the patterns above. The
+# payer-side tables have no plan column; their rates are already per payer.
+# Used by the baskets and by the code-level panel, so the two agree.
+classify_program <- function(payer, plan, payer_type) {
+  pp <- toupper(paste(payer, coalesce(plan, "")))
+  p  <- toupper(coalesce(payer, ""))
+  case_when(
+    (str_detect(pp, ma_pattern) | payer_type %in% "Medicare") &
+      !str_detect(pp, ma_not) & !str_detect(p, ma_not)              ~ "ma",
+    (str_detect(pp, mcd_pattern) | payer_type %in% "Medicaid") &
+      !str_detect(pp, mcd_not)                                       ~ "medicaid",
+    payer_type %in% "Commercial" & !str_detect(pp, medicaid_ma)      ~ "commercial",
+    TRUE                                                             ~ "other")
+}
+
+# Some files, concentrated in NC, IA, NY and PA, carry a Medicaid plan at the
+# same figure as one of the hospital's commercial contracts for the code. That
+# is a commercial rate under a Medicaid label, not a Medicaid price, so a
+# Medicaid row within 1% of any commercial rate for the same group and code is
+# dropped. (Dropping everything at or above the lowest commercial rate instead
+# removes two fifths of hospitals and lowers the median.) `d` carries a
+# `program` column; `keys` is the group a file's rates share.
+drop_medicaid_echoes <- function(d, keys) {
+  comm_rates <- d %>%
+    filter(program == "commercial") %>%
+    distinct(across(all_of(c(keys, "code"))), comm_rate = standard_charge)
+  d <- d %>% mutate(.row = row_number())
+  matched <- d %>%
+    filter(program == "medicaid") %>%
+    select(.row, all_of(c(keys, "code")), standard_charge) %>%
+    inner_join(comm_rates, by = c(keys, "code"), relationship = "many-to-many") %>%
+    filter(abs(standard_charge - comm_rate) / standard_charge < 0.01) %>%
+    distinct(.row)
+  d %>% anti_join(matched, by = ".row") %>% select(-.row)
+}
+
 
 # Medicare payment per basket DRG -------------------------------------------
 # IPPS final rule for one fiscal year, in research-data. Payment per
@@ -90,7 +126,7 @@ mcd_not <- paste0(
 
 ipps_fiscal_year <- function(d) if_else(month(d) >= 10, year(d) + 1L, year(d))
 
-medicare_basket_pay <- function(fy = 2025) {
+medicare_basket_pay <- function(fy = 2025, codes = basket_drg) {
   ipps_dir <- "data/input/payment-rates-ipps"
 
   br <- read_csv(file.path(ipps_dir, "base-rates.csv"), show_col_types = FALSE) %>%
@@ -134,7 +170,7 @@ medicare_basket_pay <- function(fy = 2025) {
     transmute(code = as.character(suppressWarnings(as.integer(msdrg))),
               mcare_pay = mcare_per_weight * as.numeric(weight),
               mcare_per_weight = mcare_per_weight) %>%
-    filter(code %in% basket_drg)
+    filter(code %in% codes)
 }
 
 
@@ -146,7 +182,7 @@ medicare_basket_pay <- function(fy = 2025) {
 # and a different number of title rows each year), so the header row is found
 # by its "HCPCS Code" label.
 
-opps_basket_pay <- function(cy) {
+opps_basket_pay <- function(cy, codes = basket_opps) {
   zips <- list.files("data/input/payment-rates-apc", full.names = TRUE,
                      pattern = paste0(cy, ".*\\.zip$"))
   zips <- zips[str_detect(toupper(basename(zips)), "ADDENDUM[ _-]?B")]
@@ -169,7 +205,7 @@ opps_basket_pay <- function(cy) {
   b %>%
     transmute(code = str_trim(`HCPCS Code`),
               mcare_pay = parse_number(`Payment Rate`)) %>%
-    filter(code %in% basket_opps, !is.na(mcare_pay))
+    filter(code %in% codes, !is.na(mcare_pay))
 }
 
 
@@ -246,53 +282,18 @@ standardized_basket <- function(rates_detail, basket_ref = NULL, keys = "ccn",
     pay_keys  <- c("code", "fy")
   }
 
-  # The payer-side tables have no plan column; their rates are already per payer.
-  payer_plan <- if ("plan" %in% names(rates_detail))
-    paste(rates_detail$payer, coalesce(rates_detail$plan, "")) else rates_detail$payer
+  if (!"plan" %in% names(rates_detail)) rates_detail$plan <- NA_character_
 
   basket_src <- rates_detail %>%
-    mutate(payer_plan = toupper(payer_plan)) %>%
     filter(code_type == ctype, rate_category == "negotiated",
            methodology_normalized %in% meth,
-           !is.na(ccn), code %in% codes, standard_charge > 0)
+           !is.na(ccn), code %in% codes, standard_charge > 0) %>%
+    mutate(program = classify_program(payer, plan, payer_type))
+  if (program == "medicaid") basket_src <- drop_medicaid_echoes(basket_src, keys)
 
-  if (program == "commercial") {
-    basket_src <- basket_src %>%
-      filter(payer_type == "Commercial", !str_detect(payer_plan, medicaid_ma))
-    floor <- 0.85
-  } else if (program == "ma") {
-    basket_src <- basket_src %>%
-      filter(str_detect(payer_plan, ma_pattern) | payer_type == "Medicare",
-             !str_detect(payer_plan, ma_not),
-             !str_detect(toupper(coalesce(payer, "")), ma_not))
-    floor <- 0.50
-  } else {
-    # Some files, concentrated in NC, IA, NY and PA, carry a Medicaid plan at
-    # the same figure as one of the hospital's commercial contracts for the
-    # code. That is a commercial rate under a Medicaid label, not a Medicaid
-    # price, so a row within 1% of any commercial rate for the same group and
-    # code is dropped. (Dropping everything at or above the lowest commercial
-    # rate instead removes two fifths of hospitals and lowers the median.)
-    comm_rates <- basket_src %>%
-      filter(payer_type == "Commercial", !str_detect(payer_plan, medicaid_ma)) %>%
-      distinct(across(all_of(c(keys, "code"))), comm_rate = standard_charge)
-    basket_src <- basket_src %>%
-      filter(str_detect(payer_plan, mcd_pattern) | payer_type == "Medicaid",
-             !str_detect(payer_plan, mcd_not)) %>%
-      mutate(.row = row_number())
-    matched <- basket_src %>%
-      select(.row, all_of(c(keys, "code")), standard_charge) %>%
-      inner_join(comm_rates, by = c(keys, "code"), relationship = "many-to-many") %>%
-      filter(abs(standard_charge - comm_rate) / standard_charge < 0.01) %>%
-      distinct(.row)
-    basket_src <- basket_src %>%
-      anti_join(matched, by = ".row") %>%
-      select(-.row)
-    floor <- 0.10
-  }
-
+  floor <- c(commercial = 0.85, ma = 0.50, medicaid = 0.10)[[program]]
   basket_src <- basket_src %>%
-    select(-payer_plan) %>%
+    filter(program == !!program) %>%
     left_join(mcare_pay %>% select(all_of(c(pay_keys, "mcare_pay"))), by = pay_keys) %>%
     filter(standard_charge >= floor * mcare_pay)
 
